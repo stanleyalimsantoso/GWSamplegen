@@ -24,21 +24,27 @@ import time
 
 from GWSamplegen.waveform_utils import get_projected_waveform_mp
 
-def run_batch(n):
+def run_batch(batch_bounds):
+	# CHANGED: pass the actual batch end as well as the start, so the final partial batch
+	# does not incorrectly assume it has samples_per_batch samples.
+	n, batch_end = batch_bounds
+	batch_size = batch_end - n
+
 	#file_idx = templates_per_file * (np.ravel(template_ids[n:n+samples_per_batch])//templates_per_file)
 	#template_idx = np.ravel(template_ids[n:n+samples_per_batch]) % templates_per_file
 
-	t_ids = np.ravel(template_ids[n:n+samples_per_batch])
+	t_ids = np.ravel(template_ids[n:batch_end])
 
 	t_ids = [int(i) for i in t_ids]
 	batch_template_params = templates[t_ids]
 
-	t_templates = np.zeros((n_templates * samples_per_batch, kmax-kmin), dtype=np.complex128)
+	# CHANGED: use len(t_ids), because the final batch can be smaller than samples_per_batch.
+	t_templates = np.zeros((len(t_ids), kmax-kmin), dtype=np.complex128)
 	#start = time.time()
 
 	# print(f'delta f: {delta_f} , f_final: {f_final} , kmin: {kmin}, kmax: {kmax}')
 	
-	for i in range(n_templates * samples_per_batch):
+	for i in range(len(t_ids)):
 		temp_fd_approximant = select_approximant(batch_template_params[i,1], batch_template_params[i,2], fd_approximant, domain='frequency')
 		t_templates[i] = get_fd_waveform(mass1 = batch_template_params[i,1], mass2 = batch_template_params[i,2], 
 						spin1z = batch_template_params[i,3], spin2z = batch_template_params[i,4],
@@ -48,12 +54,14 @@ def run_batch(n):
 	#TODO: optimise memory usage. we're creating the waveform and strain arrays separately, which is inefficient.
 	strains = {}
 	for ifo in ifos:
-		strains[ifo] = np.zeros((samples_per_batch, duration*sample_rate))
+		# CHANGED: allocate only the actual number of samples in this batch.
+		strains[ifo] = np.zeros((batch_size, duration*sample_rate))
 		#reset the PSDs
 		if noise_segments is not None:
 			psds[ifo] = []
 
-	for i in range(samples_per_batch):
+	# CHANGED: loop only over the actual number of samples in this batch.
+	for i in range(batch_size):
 		#print("sample:", n+i, "template", t_ids[i])
 		if noise_type == "Gaussian":
 			noise = np.zeros((len(ifos), duration*sample_rate))
@@ -119,9 +127,11 @@ def run_batch(n):
 		if noise_segments is not None:
 			psds[ifo] = np.repeat(np.array(psds[ifo]), n_templates, axis=0)
 
-		strain = [TimeSeries(strains[ifo][i], delta_t=delta_t) for i in range(samples_per_batch)]
+		# CHANGED: final partial batch may be smaller than samples_per_batch.
+		strain = [TimeSeries(strains[ifo][i], delta_t=delta_t) for i in range(batch_size)]
 		if save_strain:
-			fp_s[ifos.index(ifo)][n - index * samples_per_file:samples_per_batch + n- index*samples_per_file] = strains[ifo].astype(np.float32)
+			# CHANGED: write only batch_size strain rows, not samples_per_batch rows.
+			fp_s[ifos.index(ifo)][n - index * samples_per_file:n + batch_size - index*samples_per_file] = strains[ifo].astype(np.float32)
 			#(i)*n_templates*samples_per_batch + n_templates*n:(i+1)*n_templates*samples_per_batch + n_templates*n
 			#fp_s[ifo][(i)*n_templates + n_templates*n:(i+1)*n_templates + n_templates*n] = strains[ifo][i]
 
@@ -407,11 +417,14 @@ if __name__ == "__main__":
 		#n is the index of the first batch to be processed
 		end = min(n+mp_batch*samples_per_batch, (index+1)*samples_per_file)
 
-		print("starting batches",[j for j in range(n,end,samples_per_batch)])
+		# CHANGED: include the real end for each batch so the final partial batch is handled correctly.
+		batch_ranges = [(j, min(j + samples_per_batch, end)) for j in range(n, end, samples_per_batch)]
+
+		print("starting batches",[j for j, _ in batch_ranges])
 
 		start = time.time()
 		with mp.Pool(n_cpus) as p:
-			results = p.map(run_batch, [j for j in range(n,end,samples_per_batch)], chunksize=1)
+			results = p.map(run_batch, batch_ranges, chunksize=1)
 			#results = p.map(run_batch, [j for j in range(n,min(n+mp_batch*samples_per_batch, samples_per_file),samples_per_batch)])
 		template_time += time.time() - start
 
@@ -421,13 +434,16 @@ if __name__ == "__main__":
 		#for i in range(mp_batch):
 		for i in range(len(results)):
 			#t_templates, strains = results[i]
-			s_idx = n_templates * (i*samples_per_batch + n - index*samples_per_file)
-			e_idx = n_templates * ((i+1)*samples_per_batch + n - index*samples_per_file)
+			# CHANGED: use the real returned result length, so the final partial batch writes to the correct slice.
+			batch_start = batch_ranges[i][0]
+			s_idx = n_templates * (batch_start - index*samples_per_file)
 			for ifo in ifos:
+				result = results[i][ifo]
+				e_idx = s_idx + result.shape[0]
 				if save_complex:
-					fp[ifos.index(ifo)][s_idx:e_idx] = results[i][ifo].astype(np.complex64)
+					fp[ifos.index(ifo)][s_idx:e_idx] = result.astype(np.complex64)
 				else:
-					fp[ifos.index(ifo)][s_idx:e_idx] = np.abs(results[i][ifo])
+					fp[ifos.index(ifo)][s_idx:e_idx] = np.abs(result)
 		#fp.flush()
 		#garbage collect
 		del results

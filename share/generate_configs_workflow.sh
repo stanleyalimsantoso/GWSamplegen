@@ -5,8 +5,8 @@ cd ${GWSAMPLEGEN_DIR}
 config_file=$1
 dependency=$2
 
-n_jobs=20
-n_SNR_jobs=40
+n_jobs=20 #used to be 20
+n_SNR_jobs=40 #used to be 40
 
 #if config_file is not a valid file, exit
 
@@ -54,7 +54,7 @@ else
 		configs_mem=""
 	fi
 
-	main=$(ssh farnarkle2 "sbatch --job-name=${main_name} --array=0-$(($n_jobs-1)) $configs_mem --output=${GWSAMPLEGEN_DIR}/logs/%x_%a.log --dependency=after:$dependency --cpus-per-task=${configs_cpus} --parsable ${GWSAMPLEGEN_DIR}/share/generate_configs.sh $config_file $n_jobs $configs_cpus")
+	main=$(ssh farnarkle2 "sbatch --time=02:00:00 --job-name=${main_name} --array=0-$(($n_jobs-1)) $configs_mem --output=${GWSAMPLEGEN_DIR}/logs/%x_%a.log --dependency=after:$dependency --cpus-per-task=${configs_cpus} --parsable ${GWSAMPLEGEN_DIR}/share/generate_configs.sh $config_file $n_jobs $configs_cpus")
 	echo "Submitted config generation job $main"
 	cleanup_name="cleanup_"$jobname
 	cleanup=$(sbatch --job-name=${cleanup_name} --mem=1G --dependency=afterok:$main --parsable ${GWSAMPLEGEN_DIR}/share/cleanup.sh $save_dir $n_jobs)

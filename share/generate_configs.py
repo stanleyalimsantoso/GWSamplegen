@@ -42,18 +42,65 @@ from astropy.utils import iers
 iers.conf.auto_download = False
 
 
+def seobnr_ehm_model(approximant):
+    return approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]
+
+
+def as_float(x):
+    if hasattr(x, "value"):
+        return float(x.value)
+    return float(x)
+
+
+def build_td_kwargs(args, approximant, temp_f_lower, this_delta_t, include_f_final=False):
+    kwargs = {
+        "mass1": as_float(args["mass1"]),
+        "mass2": as_float(args["mass2"]),
+        "inclination": as_float(args["i"]),
+        "distance": as_float(args["d"]),
+        "approximant": approximant,
+        "f_lower": as_float(temp_f_lower),
+        "delta_t": as_float(this_delta_t),
+    }
+
+    if seobnr_ehm_model(approximant):
+        kwargs["spin1z"] = as_float(args["spin1z"])
+        kwargs["spin2z"] = as_float(args["spin2z"])
+        kwargs["eccentricity"] = as_float(args["eccentricity"])
+    elif approximant == "EccentricTD":
+        kwargs["eccentricity"] = as_float(args["eccentricity"])
+    else:
+        kwargs["spin1x"] = as_float(args["spin1x"])
+        kwargs["spin1y"] = as_float(args["spin1y"])
+        kwargs["spin1z"] = as_float(args["spin1z"])
+        kwargs["spin2x"] = as_float(args["spin2x"])
+        kwargs["spin2y"] = as_float(args["spin2y"])
+        kwargs["spin2z"] = as_float(args["spin2z"])
+
+    if include_f_final:
+        kwargs["f_final"] = as_float(8 / delta_t)
+
+    return kwargs
+
+
 
 
 def get_snr(args):
     
-    temp_td = select_approximant(args['mass1'], args['mass2'], td_approximant, domain='time')
-    temp_f_lower = min(f_lower, maximum_f_lower(args['mass1'], args['mass2']))
+    mass1 = as_float(args['mass1'])
+    mass2 = as_float(args['mass2'])
+
+    temp_td = select_approximant(mass1, mass2, td_approximant, domain='time')
+    temp_f_lower = min(f_lower, maximum_f_lower(mass1, mass2))
+    temp_delta_t = delta_t/4
     if temp_td in ["TaylorF2Ecc", "EccentricFD", "EccentricTD"]:
         temp_f_lower = 20
+    if seobnr_ehm_model(temp_td):
+        temp_f_lower = 5
     if temp_td == "IMRPhenomXPHM":
         #for whatever reason, IMRPhenomXPHM has the OPPOSITE problem to most waveforms:
         #if f_lower is too LOW, it fails to generate a waveform
-        if args['mass1'] + args['mass2'] < 4:
+        if mass1 + mass2 < 4:
             temp_f_lower = 25
             temp_delta_t = 1/2048
         else:
@@ -63,41 +110,38 @@ def get_snr(args):
         
         try:
             hp, hc = get_td_waveform(
-                mass1 = args['mass1'].value, mass2 = args['mass2'].value,
-                spin1x = args['spin1x'], spin2x = args['spin2x'],
-                spin1y = args['spin1y'], spin2y = args['spin2y'], 
-                spin1z = args['spin1z'], spin2z = args['spin2z'],
-                inclination = args['i'], distance = args['d'],
-                approximant = temp_td, f_lower = temp_f_lower, delta_t = delta_t/4
+                **build_td_kwargs(args, temp_td, temp_f_lower, temp_delta_t)
             )
-        except:
+        except Exception as e:
+            print("Failed to generate waveform. Parameters:", args, "error was", e, "temp_td:", temp_td, "temp_f_lower:", temp_f_lower, flush = True)
+            print("trying again with delta_t / 8 and f_final.")
             try:
                 hp, hc = get_td_waveform(
-                    mass1 = args['mass1'], mass2 = args['mass2'], 
-                    spin1x = args['spin1x'], spin2x = args['spin2x'],
-                    spin1y = args['spin1y'], spin2y = args['spin2y'],
-                    spin1z = args['spin1z'], spin2z = args['spin2z'],
-                    inclination = args['i'], distance = args['d'],
-                    approximant = temp_td, f_lower = temp_f_lower, delta_t = delta_t / 8, f_final = 8/delta_t
+                    **build_td_kwargs(args, temp_td, temp_f_lower, delta_t/8, include_f_final=True)
                 )
             except Exception as e:
                 print("Failed to generate waveform. Parameters:", args, "error was", e, "temp_td:", temp_td, "temp_f_lower:", temp_f_lower, flush = True)
-                print("trying again with no spins.")
-                hp, hc = get_td_waveform(
-                    mass1 = args['mass1'], mass2 = args['mass2'], 
-                    inclination = args['i'], distance = args['d'],
-                    approximant = temp_td, f_lower = temp_f_lower, delta_t = delta_t / 8, f_final = 8/delta_t
-                )
+                return None
         #downsample to the correct delta_t
         hp = hp.resample(delta_t)
         hc = hc.resample(delta_t)
 
     elif temp_td not in td_approximants() and temp_td in fd_approximants():
-        hp_f, hc_f = get_fd_waveform(
-            args, inclination=args['i'], distance=args['d'],
-            approximant = temp_td, f_lower = temp_f_lower, delta_f = 1/duration, f_final = 1024)
+        waveform_kwargs = {
+            "mass1": mass1, "mass2": mass2,
+            "spin1z": as_float(args['spin1z']), "spin2z": as_float(args['spin2z']),
+            "inclination": as_float(args['i']), "distance": as_float(args['d']),
+            "approximant": temp_td, "f_lower": temp_f_lower,
+            "delta_f": 1/duration, "f_final": 1024
+        }
+        if temp_td in ["TaylorF2Ecc", "EccentricFD"]:
+            waveform_kwargs["eccentricity"] = as_float(args['eccentricity'])
+        hp_f, hc_f = get_fd_waveform(**waveform_kwargs)
         hp = hp_f.to_timeseries(delta_t=delta_t)
         hc = hc_f.to_timeseries(delta_t=delta_t)
+    else:
+        print("Failed to generate waveform. Parameters:", args, "temp_td:", temp_td, flush = True)
+        return None
         
     snrs = {}
 
@@ -116,7 +160,6 @@ def get_snr(args):
         snrs[detector] = snr
 
     return snrs
-
 
 
 # def get_snr(args):
@@ -317,20 +360,19 @@ def get_overlaps(args):
 
     temp_f_lower = max(10, f_at_t(args['mass1'], args['mass2'], duration//2))
 
+    if seobnr_ehm_model(temp_td_approximant):
+        temp_f_lower = 5
+
     if temp_td_approximant in td_approximants():
         try:
-            hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=args['mass1'], mass2=args['mass2'],
-                                spin1x=args['spin1x'], spin2x=args['spin2x'],
-                                spin1y=args['spin1y'], spin2y=args['spin2y'],
-                                spin1z=args['spin1z'], spin2z=args['spin2z'],
-                                f_lower=temp_f_lower, delta_t=1/(2048))
+            hp,_ = get_td_waveform(
+                **build_td_kwargs(args, temp_td_approximant, temp_f_lower, delta_t)
+            )
         except:
             print("Failed to get overlap with parameters ", args, "retrying with delta_t = 1/(2048*8)")
-            hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=args['mass1'], mass2=args['mass2'],
-                                spin1x=args['spin1x'], spin2x=args['spin2x'],
-                                spin1y=args['spin1y'], spin2y=args['spin2y'],
-                                spin1z=args['spin1z'], spin2z=args['spin2z'],
-                                f_lower=temp_f_lower, delta_t=1/(8*2048))
+            hp,_ = get_td_waveform(
+                **build_td_kwargs(args, temp_td_approximant, temp_f_lower, delta_t/8, include_f_final=True)
+            )
 
         hp = hp.resample(delta_t)
         if -hp.sample_times[0] > duration:
@@ -345,19 +387,37 @@ def get_overlaps(args):
         except:
             print("failed to convert to freq. series on sample ", args)
             print("masses were ", args['mass1'], args['mass2'])
+            raise
         del hp
     elif temp_td_approximant not in td_approximants() and temp_td_approximant in fd_approximants():
         print("TD approximant is FD only. No need to convert.")
-        hp_f, _ = get_fd_waveform(args, approximant=temp_td_approximant, f_lower=20, delta_f=1/duration)
+        waveform_kwargs = {
+            "mass1": as_float(args['mass1']), "mass2": as_float(args['mass2']),
+            "spin1z": as_float(args['spin1z']), "spin2z": as_float(args['spin2z']),
+            "approximant": temp_td_approximant, "f_lower": temp_f_lower,
+            "delta_f": 1/duration
+        }
+        if temp_td_approximant in ["TaylorF2Ecc", "EccentricFD"]:
+            waveform_kwargs["eccentricity"] = as_float(args['eccentricity'])
+        hp_f, _ = get_fd_waveform(**waveform_kwargs)
 
 
     olaps = []
     for j in range(len(args['template_waveforms'])):
         idx = int(args['template_waveforms'][j])
         temp_fd_approximant = select_approximant(template_bank_params[idx][1], template_bank_params[idx][2], fd_approximant, domain='frequency')
-        hpt_f, _ = get_fd_waveform(mass1 = template_bank_params[idx][1], mass2 = template_bank_params[idx][2],
-                                spin1z = template_bank_params[idx][3], spin2z = template_bank_params[idx][4],
-                                f_lower = temp_f_lower, delta_f = 1/1024, f_final = 2048, approximant = temp_fd_approximant)
+        waveform_kwargs = {
+            "mass1": template_bank_params[idx][1], "mass2": template_bank_params[idx][2],
+            "spin1z": template_bank_params[idx][3], "spin2z": template_bank_params[idx][4],
+            "f_lower": temp_f_lower, "delta_f": 1/duration, "f_final": 2048,
+            "approximant": temp_fd_approximant
+        }
+        if temp_fd_approximant in ["TaylorF2Ecc", "EccentricFD"]:
+            if template_bank_params.shape[1] > 6:
+                waveform_kwargs["eccentricity"] = template_bank_params[idx][6]
+            else:
+                waveform_kwargs["eccentricity"] = template_bank_params[idx][5]
+        hpt_f, _ = get_fd_waveform(**waveform_kwargs)
         hpt_f.resize(len(hp_f))
         olap = matchedfilter.match(hp_f, hpt_f, psd=psds['L1'], low_frequency_cutoff=f_lower, high_frequency_cutoff=1024)[0]
         olaps.append(olap)
@@ -763,13 +823,18 @@ import h5py
 from pycbc.tmpltbank.coord_utils import get_cov_params
 def load_pycbc_templates_from_hdf(hdf_file):
     f = h5py.File(hdf_file, 'r')
-    templates = np.zeros((len(f['mass1']),6))
+    if 'eccentricity' in f.keys():
+        templates = np.zeros((len(f['mass1']),7))
+    else:
+        templates = np.zeros((len(f['mass1']),6))
     templates[:,1] = f['mass1'][()]
     templates[:,2] = f['mass2'][()]
     templates[:,3] = f['spin1z'][()]
     templates[:,4] = f['spin2z'][()]
     templates[:,5] = f['f_lower'][()]
     templates[:,0] = chirp_mass(templates[:,1], templates[:,2])
+    if 'eccentricity' in f.keys():
+        templates[:,6] = f['eccentricity'][()]
 
     #sort by chirp mass
     templates = templates[templates[:,0].argsort()]

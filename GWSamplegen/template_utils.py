@@ -1,111 +1,382 @@
-from GWSamplegen.waveform_utils import maximum_f_lower, t_at_f, select_approximant, fast_point_distance
-from pycbc.waveform import get_td_waveform, get_fd_waveform, td_approximants, fd_approximants
-import numpy as np
+from GWSamplegen.waveform_utils import (
+    maximum_f_lower,
+    t_at_f,
+    select_approximant,
+    fast_point_distance,
+)
+
+from pycbc.waveform import (
+    get_td_waveform,
+    get_fd_waveform,
+    td_approximants,
+    fd_approximants,
+)
+
 from pycbc.filter import matchedfilter
+
+import numpy as np
 import gc
 
-def cfac(e):
-    #a correction factor: when searching for circular templates for an eccentric waveform,
-    #adjust the template mass by this factor. Tested on BNS signals.
-    return e/20 + 1
+
+def as_float(x):
+    if hasattr(x, "value"):
+        return float(x.value)
+
+    return float(x)
 
 
-def find_templates(waveform, args, futile_limit = 10, match_target = 0.9, required_templates = 10, acceptable_thresh = 10):
-    #waveform is a dictionary containing the waveform parameters
+def seobnr_ehm_model(approximant):
+    return approximant in [
+        "SEOBNRv5EHM",
+        "SEOBNRv6EHM",
+    ]
 
-    #print("f_lower: ", f_lower)
-    #used to be parameters, templates, psd, futile_limit = 10, match_target = 0.9, required_templates = 10, acceptable_thresh = 10
-    olaps = []
 
-    if "eccentricity" in waveform:
-        #a = (eccentric_masses_to_circular(waveform['eccentricity']) -1) /8 + 1
-        a = cfac(waveform['eccentricity'])
-    else: 
-        a = 1
+def find_templates(
+    waveform,
+    args,
+    futile_limit=10,
+    match_target=0.9,
+    required_templates=10,
+    acceptable_thresh=10,
+):
+    """
+    Select candidate templates using the smart-match metric,
+    calculate their exact overlaps, and return the best templates.
 
-    idx = np.argsort(fast_point_distance(args["aXis"], (waveform['mass1'] * a, waveform['mass2'] * a, 
-                                            waveform['spin1z'], waveform['spin2z']), args["metricParams"]))
-    
-    temp_td_approximant = select_approximant(waveform['mass1'], waveform['mass2'], args["td_approximant"], domain='time')
+    Template-bank column order:
 
-    #note: approximant for hp_f was IMRPhenomPv2
-    #this waveform should be fast FD waveform that's accurate (for BBH that's IMRPhenomPv2)
-    #hp_f, _ = get_fd_waveform(mass1 = waveform['mass1'], mass2 = waveform['mass2'],
-    #        spin1z = waveform['spin1z'], spin2z = waveform['spin2z'],
-    #        f_lower = 10, delta_f = 1/1024, f_final = 2048*4, approximant = waveform_approximant)
+        0: chirp mass
+        1: mass1
+        2: mass2
+        3: spin1z
+        4: spin2z
+        5: eccentricity
+    """
 
-    #temp_f_lower = min(10, maximum_f_lower(waveform['mass1'], waveform['mass2']))
-    if temp_td_approximant != "SpinTaylorT4" and t_at_f(waveform['mass1'], waveform['mass2'], 10) > 100:
+    overlaps = []
+
+    # No eccentric chirp-mass correction for now.
+    a = 1.0
+
+    smart_distances = fast_point_distance(
+        args["aXis"],
+        (
+            waveform["mass1"] * a,
+            waveform["mass2"] * a,
+            waveform["spin1z"],
+            waveform["spin2z"],
+        ),
+        args["metricParams"],
+    )
+
+    # Template indices ranked by smart-match distance.
+    ranked_indices = np.argsort(smart_distances)
+
+    temp_td_approximant = select_approximant(
+        waveform["mass1"],
+        waveform["mass2"],
+        args["td_approximant"],
+        domain="time",
+    )
+
+    # Choose the starting frequency for the injection waveform.
+    if (
+        temp_td_approximant != "SpinTaylorT4"
+        and t_at_f(
+            waveform["mass1"],
+            waveform["mass2"],
+            10,
+        )
+        > 100
+    ):
         temp_f_lower = 20
     else:
         temp_f_lower = 10
-    temp_f_lower = min(temp_f_lower, maximum_f_lower(waveform['mass1'], waveform['mass2']))
 
-    if temp_td_approximant in ["TaylorF2Ecc", "EccentricFD", "EccentricTD"]:
-        print("Eccentric approximant detected. Using f_lower = 20 Hz.")
-        temp_f_lower = 20
-    temp_delta_t = 1/(8*2048)
+    temp_f_lower = min(
+        temp_f_lower,
+        maximum_f_lower(
+            waveform["mass1"],
+            waveform["mass2"],
+        ),
+    )
+
+    if temp_td_approximant in [
+        "TaylorF2Ecc",
+        "EccentricFD",
+        "EccentricTD",
+    ]:
+        print(
+            "Eccentric approximant detected. "
+            "Using f_lower = 20 Hz."
+        )
+
+        temp_f_lower = min(
+            20,
+            maximum_f_lower(
+                waveform["mass1"],
+                waveform["mass2"],
+            ),
+        )
+
+    # Initially generate the waveform at a high sample rate.
+    temp_delta_t = 1 / (8 * 2048)
+
     if temp_td_approximant == "IMRPhenomXPHM":
-        if waveform['mass1'] + waveform['mass2'] < 4:
+        if waveform["mass1"] + waveform["mass2"] < 4:
             temp_f_lower = 25
-            temp_delta_t = 1/2048
+            temp_delta_t = 1 / 2048
         else:
             temp_f_lower = 15
+
     hp = None
+
+    # ============================================================
+    # GENERATE THE INJECTION WAVEFORM
+    # ============================================================
+
     if temp_td_approximant in td_approximants():
         try:
-            hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=waveform['mass1'], mass2=waveform['mass2'],
-                                spin1x=waveform['spin1x'], spin2x=waveform['spin2x'],
-                                spin1y=waveform['spin1y'], spin2y=waveform['spin2y'],
-                                spin1z=waveform['spin1z'], spin2z=waveform['spin2z'],
-                                f_lower=temp_f_lower, delta_t=temp_delta_t)
-        except:
-            print("Failed to generate waveform for injection. Parameters:", waveform, flush=True)
-            hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=waveform['mass1'], mass2=waveform['mass2'],
-                    f_lower=temp_f_lower, delta_t=temp_delta_t)
-        hp = hp.resample(1/2048)
+            if seobnr_ehm_model(temp_td_approximant):
+                # Eccentric aligned-spin SEOBNR waveform.
+                hp, _ = get_td_waveform(
+                    approximant=temp_td_approximant,
+                    mass1=as_float(waveform["mass1"]),
+                    mass2=as_float(waveform["mass2"]),
+                    spin1z=as_float(waveform["spin1z"]),
+                    spin2z=as_float(waveform["spin2z"]),
+                    eccentricity=as_float(
+                        waveform["eccentricity"]
+                    ),
+                    f_lower=as_float(temp_f_lower),
+                    delta_t=temp_delta_t,
+                )
+
+            elif temp_td_approximant == "EccentricTD":
+                hp, _ = get_td_waveform(
+                    approximant=temp_td_approximant,
+                    mass1=as_float(waveform["mass1"]),
+                    mass2=as_float(waveform["mass2"]),
+                    eccentricity=as_float(
+                        waveform["eccentricity"]
+                    ),
+                    f_lower=as_float(temp_f_lower),
+                    delta_t=temp_delta_t,
+                )
+
+            else:
+                hp, _ = get_td_waveform(
+                    approximant=temp_td_approximant,
+                    mass1=as_float(waveform["mass1"]),
+                    mass2=as_float(waveform["mass2"]),
+                    spin1x=as_float(waveform["spin1x"]),
+                    spin1y=as_float(waveform["spin1y"]),
+                    spin1z=as_float(waveform["spin1z"]),
+                    spin2x=as_float(waveform["spin2x"]),
+                    spin2y=as_float(waveform["spin2y"]),
+                    spin2z=as_float(waveform["spin2z"]),
+                    f_lower=as_float(temp_f_lower),
+                    delta_t=temp_delta_t,
+                )
+
+        except Exception as error:
+            print(
+                "Failed to generate waveform for injection. "
+                "Parameters:",
+                waveform,
+                flush=True,
+            )
+
+            print(
+                "Error:",
+                repr(error),
+                flush=True,
+            )
+
+            raise
+
+        # Reduce the waveform to a 2048 Hz sample rate.
+        hp = hp.resample(1 / 2048)
 
         if -hp.sample_times[0] > args["duration"]:
-            print("shortening sample")
-            chop = np.argmin(np.abs(hp.sample_times + args["duration"]-10))
-            hp.start_time = hp.sample_times[chop]
-            hp.data = hp.data[chop:]
-            print("New sample delta f is ", 1/hp.delta_f)
+            print("Shortening sample.")
 
-        #print("trying to convert to frequency series")
-        hp_f = hp.to_frequencyseries(delta_f=1/args["duration"])
+            chop = np.argmin(
+                np.abs(
+                    hp.sample_times
+                    + args["duration"]
+                    - 10
+                )
+            )
 
-    elif args["td_approximant"] not in td_approximants() and args["td_approximant"] in fd_approximants():
-        print("TD approximant is FD only. No need to convert.")
-        hp_f, _ = get_fd_waveform(waveform, approximant = args["td_approximant"], f_lower = temp_f_lower, delta_f = 1/args["duration"])
+            hp = hp[chop:]
 
-    for j in range(futile_limit):
-        #note: approximant for hpt_f was SEOBNRv4_ROM
-        #this waveform should be the template bank waveform. Should NOT include precession etc. 
-        #unless the bank was generated with it.
-        temp_fd_approximant = select_approximant(args["template_bank_params"][idx[j]][1], args["template_bank_params"][idx[j]][2], args["fd_approximant"], domain='frequency')
-        hpt_f, _ = get_fd_waveform(mass1 = args["template_bank_params"][idx[j]][1], mass2 = args["template_bank_params"][idx[j]][2],
-                                spin1z = args["template_bank_params"][idx[j]][3], spin2z = args["template_bank_params"][idx[j]][4],
-                                f_lower = temp_f_lower, delta_f = 1/1024, f_final = 2048*4, approximant = temp_fd_approximant)
-        
-        hpt_f.resize(len(hp_f))
-        olap = matchedfilter.match(hp_f, hpt_f, psd=args["psds"]['L1'], low_frequency_cutoff=args["f_lower"], high_frequency_cutoff=1024)[0]
-        #olap = get_overlap_nsbh_mp((hp_f, args["template_bank_params"][idx[j]], args["template_bank_params"][idx[j],5]))
-        olaps.append(olap)
-        #if olap > match_target:
-        #    print("found a match for injection ", n)
+        hp_f = hp.to_frequencyseries(
+            delta_f=1 / args["duration"]
+        )
+
+    elif temp_td_approximant in fd_approximants():
+        injection_kwargs = {
+            "approximant": temp_td_approximant,
+            "mass1": as_float(waveform["mass1"]),
+            "mass2": as_float(waveform["mass2"]),
+            "spin1z": as_float(waveform["spin1z"]),
+            "spin2z": as_float(waveform["spin2z"]),
+            "f_lower": as_float(temp_f_lower),
+            "f_final": 1024,
+            "delta_f": 1 / args["duration"],
+        }
+
+        if temp_td_approximant in [
+            "TaylorF2Ecc",
+            "EccentricFD",
+        ]:
+            injection_kwargs["eccentricity"] = as_float(
+                waveform["eccentricity"]
+            )
+
+        hp_f, _ = get_fd_waveform(
+            **injection_kwargs
+        )
+
+    else:
+        raise ValueError(
+            f"Approximant {temp_td_approximant} "
+            "is not available in either the time "
+            "or frequency domain."
+        )
+
+    # ============================================================
+    # GENERATE AND MATCH THE CANDIDATE TEMPLATES
+    # ============================================================
+
+    number_to_test = min(
+        futile_limit,
+        len(ranked_indices),
+    )
+
+    tested_indices = ranked_indices[
+        :number_to_test
+    ]
+
+    for j, template_index in enumerate(
+        tested_indices
+    ):
+        template = args[
+            "template_bank_params"
+        ][template_index]
+
+        temp_fd_approximant = select_approximant(
+            template[1],
+            template[2],
+            args["fd_approximant"],
+            domain="frequency",
+        )
+
+        template_kwargs = {
+            "approximant": temp_fd_approximant,
+            "mass1": as_float(template[1]),
+            "mass2": as_float(template[2]),
+            "spin1z": as_float(template[3]),
+            "spin2z": as_float(template[4]),
+            "f_lower": as_float(temp_f_lower),
+            "f_final": 1024,
+            "delta_f": 1 / args["duration"],
+        }
+
+        if temp_fd_approximant in [
+            "TaylorF2Ecc",
+            "EccentricFD",
+        ]:
+            template_kwargs["eccentricity"] = as_float(
+                template[5]
+            )
+
+        hpt_f, _ = get_fd_waveform(
+            **template_kwargs
+        )
+
+        hpt_f.resize(
+            len(hp_f)
+        )
+
+        overlap = matchedfilter.match(
+            hp_f,
+            hpt_f,
+            psd=args["psds"]["L1"],
+            low_frequency_cutoff=args["f_lower"],
+            high_frequency_cutoff=1024,
+        )[0]
+
+        overlaps.append(
+            overlap
+        )
+
         del hpt_f
 
-        if np.max(olaps) > match_target and j == acceptable_thresh:
-            #print("found good enough matches for injection ", n, "best was ", np.max(olaps))
+        # Stop once a sufficiently good match has been found,
+        # after testing at least acceptable_thresh templates.
+        if (
+            np.max(overlaps) > match_target
+            and (j + 1) >= acceptable_thresh
+        ):
             break
-    olaps = np.array(olaps)
-    if np.max(olaps) < match_target:
-        print("failed to find a good match for injection. best was ", np.max(olaps), ". m1, m2 were: ", waveform['mass1'], waveform['mass2'])
+
+    # ============================================================
+    # RETURN THE BEST TESTED TEMPLATES
+    # ============================================================
+
+    overlaps = np.asarray(
+        overlaps
+    )
+
+    if len(overlaps) == 0:
+        raise RuntimeError(
+            "No templates were tested."
+        )
+
+    if np.max(overlaps) < match_target:
+        print(
+            "Failed to find a good match for injection. "
+            "Best overlap was",
+            np.max(overlaps),
+            ". m1, m2 were:",
+            waveform["mass1"],
+            waveform["mass2"],
+        )
+
     else:
-        print("found a good match for injection. best was ", np.max(olaps))
-    #argsort the olaps and return the template ids
-    del hp_f, hp
-    #run garbage collection
+        print(
+            "Found a good match for injection. "
+            "Best overlap was",
+            np.max(overlaps),
+        )
+
+    # If the loop stopped early, keep only indices that
+    # actually had their exact overlaps calculated.
+    tested_indices = tested_indices[
+        :len(overlaps)
+    ]
+
+    best_order = np.argsort(
+        overlaps
+    )[::-1][:required_templates]
+
+    best_overlaps = overlaps[
+        best_order
+    ]
+
+    best_template_indices = tested_indices[
+        best_order
+    ]
+
+    del hp_f
+    del hp
+
     gc.collect()
-    return olaps[np.argsort(olaps)[::-1][:required_templates]], idx[np.argsort(olaps)[::-1][:required_templates]] 
+
+    return (
+        best_overlaps,
+        best_template_indices,
+    )
