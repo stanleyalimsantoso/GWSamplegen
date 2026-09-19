@@ -19,7 +19,7 @@ import numpy as np
 from typing import List, Tuple, Generator
 from pycbc.types.timeseries import TimeSeries
 from pycbc.types import FrequencySeries
-from pycbc.psd import interpolate, inverse_spectrum_truncation
+from pycbc.psd import interpolate, inverse_spectrum_truncation, from_numpy_arrays
 import json
 from GWSamplegen.waveform_utils import t_at_f
 from pathlib import Path
@@ -681,6 +681,49 @@ def load_psd(
 		
 	return psds
 
+def load_psds_from_txt(
+		psd_files: List[str],
+		duration: int,
+		ifos: List[str],
+		f_lower: int,
+		sample_rate: int
+):
+	"""
+	Load a PSD from a text file. The text file can have a header or not.
+	The function will automatically detect if there's a header and skip it.
+	The function will return the frequency and PSD arrays.
+	"""
+	psds = {}
+	# Try to load the PSD without skipping any rows
+
+	for ifo in ifos:
+		if len(psd_files) != len(ifos) and len(psd_files) != 1:
+			raise ValueError(f"Number of PSD files ({len(psd_files)}) does not match number of ifos ({len(ifos)}).")
+			
+		if len(psd_files) == 1:
+			psd_file = psd_files[0]
+		else:
+			psd_file = psd_files[ifos.index(ifo)]
+			
+		try:
+			psd = np.loadtxt(psd_file, usecols=(0, 1))
+			# Check if the first row is a header by trying to convert it to float
+			float(psd[0, 0])
+			float(psd[0, 1])
+		except ValueError:
+			# If there's a ValueError, it means there's a header, so we skip the first row
+			psd = np.loadtxt(psd_file, usecols=(0, 1), skiprows=1)
+		psd = from_numpy_arrays(psd[:,0], psd[:,1], int(sample_rate * duration /2 + 1),  delta_f=1/duration, low_freq_cutoff=f_lower )
+		#psd = inverse_spectrum_truncation(psd, int(sample_rate * duration), low_frequency_cutoff=f_lower)
+		psds[ifo] = psd
+		#try to intelligently detect if the file is an ASD file. Do this by testing the value near a frequency of 100 Hz. 
+		#If the value is greater than 1e-30, it's probably an ASD and needs to be squared.
+		if np.interp(100, psd.sample_frequencies, psd) > 1e-30:
+			psds[ifo].data = psd.data**2
+			print(f"Detected that {psd_file} is an ASD file. Converting to a PSD.")
+		psds[ifo] = interpolate(psds[ifo], delta_f=1/duration)
+		psds[ifo] = inverse_spectrum_truncation(psds[ifo], int(4*sample_rate), low_frequency_cutoff=f_lower)
+	return psds
 
 def get_valid_noise_times_from_segments(
 		segment_tuples: List[Tuple[int,int]],
@@ -785,7 +828,7 @@ def psd_from_segments(segments, duration, detector, delta_t, f_lower, max_segmen
 	return FrequencySeries(psd, delta_f = psds[0].delta_f, epoch = psds[0].epoch)
 
 
-def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = False, root = "/datasets/LIGO/public/"):
+def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = False, root = "/datasets/LIGO/public/", return_bad_data=False):
 	"""OzStar-specific function for fetching GW data."""
 
 	#choose closest supported sample rate
@@ -828,13 +871,13 @@ def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = F
 	root = os.path.join(root, "gwosc.osgstorage.org", "gwdata")
 
 	#by looking in reverse order we avoid prematurely selecting the wrong chunk
-	ObsRuns = ["O4a", "O3b", "O3a", "O2", "O1"]
-
+	ObsRuns = ["O4b", "O4a", "O3b", "O3a", "O2", "O1"]
 	for run in ObsRuns:
 		if verbose:
 			print("Checking run", run)
-
-		if run == "O4a":
+		if run == "O4b":
+			middle = "O4b_4KHZ_R1/STRAIN_HDF"
+		elif run == "O4a":
 			middle = "O4a_4KHZ_R1/STRAIN_HDF"
 		else:
 			middle = "strain.4k/hdf.v1"
@@ -908,6 +951,10 @@ def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = F
 			print("Ifo:", ifo)
 
 		dat = dat.to_pycbc()
+
+		#replace NANs with zeros if return_bad_data is True
+		if return_bad_data:
+			dat.data[np.isnan(dat.data)] = 0
 		dat = dat.resample(target_delta_t)
 
 	else:
@@ -928,17 +975,24 @@ def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = F
 			delta_t=dat_start.delta_t,
 			epoch=dat_start.start_time
 		)
+
+		if return_bad_data:
+			dat.data[np.isnan(dat.data)] = 0
+
 		dat = dat.resample(target_delta_t)
 
 	if np.any(np.isnan(dat.data)):
 		print("WARNING: Found NaNs in the data!")
 		print("GPS time:", gps_start)
 		print("Ifo:", ifo)
-		print("Returning None for now.")
-		return None
+		if return_bad_data:
+			print("Returning data with NaNs replaced with zeros.")
+			dat.data[np.isnan(dat.data)] = 0
+		else:
+			print("Returning None for now.")
+			return None
 
 	return dat
-
 
 def get_data_from_local(gps_start, duration, ifo, gwf_files, verbose = False):
 	"""Check local .gwf files for data covering the requested gps time. Designed
@@ -950,6 +1004,7 @@ def get_data_from_local(gps_start, duration, ifo, gwf_files, verbose = False):
 		"O3a": {"frame": "_GWOSC_O3a_4KHZ_R1", "channel": ":GWOSC-4KHZ_R1_STRAIN"},
 		"O3b": {"frame": "_GWOSC_O3b_4KHZ_R1", "channel": ":GWOSC-4KHZ_R1_STRAIN"},
 		"O4a": {"frame": "_GWOSC_O4a_4KHZ_R1", "channel": ":GWOSC-4KHZ_R1_STRAIN"},
+		"O4b": {"frame": "_GWOSC_O4b_4KHZ_R1", "channel": ":GWOSC-4KHZ_R1_STRAIN"}
 	}
 
 	if gps_start >= 1126051217 and gps_start < 1137254417:
@@ -962,6 +1017,8 @@ def get_data_from_local(gps_start, duration, ifo, gwf_files, verbose = False):
 		run = "O3b"
 	elif gps_start >= 1368195220 and gps_start < 1389456018:
 		run = "O4a"
+	elif gps_start >= 1396417050 and gps_start < 1422118818:
+		run = "O4b"
 
 	if verbose:
 		print("Checking local .gwf files for data...")
@@ -982,5 +1039,7 @@ def gps_to_run(gps_time):
 		return "O3b"
 	elif gps_time >= 1368195220 and gps_time < 1389456018:
 		return "O4a"
+	elif gps_time >= 1396417050 and gps_time < 1422118818:
+		return "O4b"
 	else:
 		return None

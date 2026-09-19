@@ -3,19 +3,16 @@ from GWSamplegen.waveform_utils import (
     t_at_f,
     select_approximant,
     fast_point_distance,
+    chirp_mass,
 )
 
-from pycbc.waveform import (
-    get_td_waveform,
-    get_fd_waveform,
-    td_approximants,
-    fd_approximants,
-)
+from pycbc.waveform import (get_td_waveform, get_fd_waveform, td_approximants, fd_approximants)
 
 from pycbc.filter import matchedfilter
 
 import numpy as np
 import gc
+import h5py
 
 
 def as_float(x):
@@ -26,10 +23,34 @@ def as_float(x):
 
 
 def seobnr_ehm_model(approximant):
-    return approximant in [
-        "SEOBNRv5EHM",
-        "SEOBNRv6EHM",
-    ]
+    return approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]
+
+
+def template_eccentricity(template):
+    """Read eccentricity from the explicit seven-column bank layout."""
+    if len(template) != 7:
+        raise ValueError(
+            "Eccentric templates require seven columns: "
+            "chirp_mass, mass1, mass2, spin1z, spin2z, f_lower, eccentricity. "
+            "Regenerate template_params.npy from the eccentric HDF bank."
+        )
+    eccentricity = as_float(template[6])
+    if not np.isfinite(eccentricity) or not 0 <= eccentricity < 1:
+        raise ValueError(f"Invalid template eccentricity: {eccentricity}")
+    return eccentricity
+
+
+def load_pycbc_templates_from_hdf(hdf_file):
+    """Load and sort a bank; column 5 is f_lower, optional column 6 is eccentricity."""
+    with h5py.File(hdf_file, "r") as f:
+        has_eccentricity = "eccentricity" in f
+        templates = np.zeros((len(f["mass1"]), 7 if has_eccentricity else 6))
+        for column, name in enumerate(("mass1", "mass2", "spin1z", "spin2z", "f_lower"), 1):
+            templates[:, column] = f[name][()]
+        templates[:, 0] = chirp_mass(templates[:, 1], templates[:, 2])
+        if has_eccentricity:
+            templates[:, 6] = f["eccentricity"][()]
+    return templates[templates[:, 0].argsort()]
 
 
 def find_templates(
@@ -51,7 +72,8 @@ def find_templates(
         2: mass2
         3: spin1z
         4: spin2z
-        5: eccentricity
+        5: f_lower
+        6: eccentricity (present for eccentric banks)
     """
 
     overlaps = []
@@ -61,12 +83,7 @@ def find_templates(
 
     smart_distances = fast_point_distance(
         args["aXis"],
-        (
-            waveform["mass1"] * a,
-            waveform["mass2"] * a,
-            waveform["spin1z"],
-            waveform["spin2z"],
-        ),
+        (waveform["mass1"] * a, waveform["mass2"] * a, waveform["spin1z"], waveform["spin2z"]),
         args["metricParams"],
     )
 
@@ -83,42 +100,19 @@ def find_templates(
     # Choose the starting frequency for the injection waveform.
     if (
         temp_td_approximant != "SpinTaylorT4"
-        and t_at_f(
-            waveform["mass1"],
-            waveform["mass2"],
-            10,
-        )
+        and t_at_f(waveform["mass1"], waveform["mass2"], 10)
         > 100
     ):
         temp_f_lower = 20
     else:
         temp_f_lower = 10
 
-    temp_f_lower = min(
-        temp_f_lower,
-        maximum_f_lower(
-            waveform["mass1"],
-            waveform["mass2"],
-        ),
-    )
+    temp_f_lower = min(temp_f_lower, maximum_f_lower(waveform["mass1"], waveform["mass2"]))
 
-    if temp_td_approximant in [
-        "TaylorF2Ecc",
-        "EccentricFD",
-        "EccentricTD",
-    ]:
-        print(
-            "Eccentric approximant detected. "
-            "Using f_lower = 20 Hz."
-        )
+    if temp_td_approximant in ["TaylorF2Ecc", "EccentricFD", "EccentricTD"]:
+        print("Eccentric approximant detected. " "Using f_lower = 20 Hz.")
 
-        temp_f_lower = min(
-            20,
-            maximum_f_lower(
-                waveform["mass1"],
-                waveform["mass2"],
-            ),
-        )
+        temp_f_lower = min(20, maximum_f_lower(waveform["mass1"], waveform["mass2"]))
 
     # Initially generate the waveform at a high sample rate.
     temp_delta_t = 1 / (8 * 2048)
@@ -146,9 +140,7 @@ def find_templates(
                     mass2=as_float(waveform["mass2"]),
                     spin1z=as_float(waveform["spin1z"]),
                     spin2z=as_float(waveform["spin2z"]),
-                    eccentricity=as_float(
-                        waveform["eccentricity"]
-                    ),
+                    eccentricity=as_float(waveform["eccentricity"]),
                     f_lower=as_float(temp_f_lower),
                     delta_t=temp_delta_t,
                 )
@@ -158,9 +150,7 @@ def find_templates(
                     approximant=temp_td_approximant,
                     mass1=as_float(waveform["mass1"]),
                     mass2=as_float(waveform["mass2"]),
-                    eccentricity=as_float(
-                        waveform["eccentricity"]
-                    ),
+                    eccentricity=as_float(waveform["eccentricity"]),
                     f_lower=as_float(temp_f_lower),
                     delta_t=temp_delta_t,
                 )
@@ -181,18 +171,9 @@ def find_templates(
                 )
 
         except Exception as error:
-            print(
-                "Failed to generate waveform for injection. "
-                "Parameters:",
-                waveform,
-                flush=True,
-            )
+            print("Failed to generate waveform for injection. " "Parameters:", waveform, flush=True)
 
-            print(
-                "Error:",
-                repr(error),
-                flush=True,
-            )
+            print("Error:", repr(error), flush=True)
 
             raise
 
@@ -202,19 +183,11 @@ def find_templates(
         if -hp.sample_times[0] > args["duration"]:
             print("Shortening sample.")
 
-            chop = np.argmin(
-                np.abs(
-                    hp.sample_times
-                    + args["duration"]
-                    - 10
-                )
-            )
+            chop = np.argmin(np.abs(hp.sample_times + args["duration"] - 10))
 
             hp = hp[chop:]
 
-        hp_f = hp.to_frequencyseries(
-            delta_f=1 / args["duration"]
-        )
+        hp_f = hp.to_frequencyseries(delta_f=1 / args["duration"])
 
     elif temp_td_approximant in fd_approximants():
         injection_kwargs = {
@@ -228,17 +201,10 @@ def find_templates(
             "delta_f": 1 / args["duration"],
         }
 
-        if temp_td_approximant in [
-            "TaylorF2Ecc",
-            "EccentricFD",
-        ]:
-            injection_kwargs["eccentricity"] = as_float(
-                waveform["eccentricity"]
-            )
+        if temp_td_approximant in ["TaylorF2Ecc", "EccentricFD"]:
+            injection_kwargs["eccentricity"] = as_float(waveform["eccentricity"])
 
-        hp_f, _ = get_fd_waveform(
-            **injection_kwargs
-        )
+        hp_f, _ = get_fd_waveform(**injection_kwargs)
 
     else:
         raise ValueError(
@@ -251,21 +217,12 @@ def find_templates(
     # GENERATE AND MATCH THE CANDIDATE TEMPLATES
     # ============================================================
 
-    number_to_test = min(
-        futile_limit,
-        len(ranked_indices),
-    )
+    number_to_test = min(futile_limit, len(ranked_indices))
 
-    tested_indices = ranked_indices[
-        :number_to_test
-    ]
+    tested_indices = ranked_indices[:number_to_test]
 
-    for j, template_index in enumerate(
-        tested_indices
-    ):
-        template = args[
-            "template_bank_params"
-        ][template_index]
+    for j, template_index in enumerate(tested_indices):
+        template = args["template_bank_params"][template_index]
 
         temp_fd_approximant = select_approximant(
             template[1],
@@ -285,21 +242,14 @@ def find_templates(
             "delta_f": 1 / args["duration"],
         }
 
-        if temp_fd_approximant in [
-            "TaylorF2Ecc",
-            "EccentricFD",
+        if seobnr_ehm_model(temp_fd_approximant) or temp_fd_approximant in [
+            "TaylorF2Ecc", "EccentricFD",
         ]:
-            template_kwargs["eccentricity"] = as_float(
-                template[5]
-            )
+            template_kwargs["eccentricity"] = template_eccentricity(template)
 
-        hpt_f, _ = get_fd_waveform(
-            **template_kwargs
-        )
+        hpt_f, _ = get_fd_waveform(**template_kwargs)
 
-        hpt_f.resize(
-            len(hp_f)
-        )
+        hpt_f.resize(len(hp_f))
 
         overlap = matchedfilter.match(
             hp_f,
@@ -309,32 +259,23 @@ def find_templates(
             high_frequency_cutoff=1024,
         )[0]
 
-        overlaps.append(
-            overlap
-        )
+        overlaps.append(overlap)
 
         del hpt_f
 
         # Stop once a sufficiently good match has been found,
         # after testing at least acceptable_thresh templates.
-        if (
-            np.max(overlaps) > match_target
-            and (j + 1) >= acceptable_thresh
-        ):
+        if (np.max(overlaps) > match_target and (j + 1) >= acceptable_thresh):
             break
 
     # ============================================================
     # RETURN THE BEST TESTED TEMPLATES
     # ============================================================
 
-    overlaps = np.asarray(
-        overlaps
-    )
+    overlaps = np.asarray(overlaps)
 
     if len(overlaps) == 0:
-        raise RuntimeError(
-            "No templates were tested."
-        )
+        raise RuntimeError("No templates were tested.")
 
     if np.max(overlaps) < match_target:
         print(
@@ -347,36 +288,21 @@ def find_templates(
         )
 
     else:
-        print(
-            "Found a good match for injection. "
-            "Best overlap was",
-            np.max(overlaps),
-        )
+        print("Found a good match for injection. " "Best overlap was", np.max(overlaps))
 
     # If the loop stopped early, keep only indices that
     # actually had their exact overlaps calculated.
-    tested_indices = tested_indices[
-        :len(overlaps)
-    ]
+    tested_indices = tested_indices[:len(overlaps)]
 
-    best_order = np.argsort(
-        overlaps
-    )[::-1][:required_templates]
+    best_order = np.argsort(overlaps)[::-1][:required_templates]
 
-    best_overlaps = overlaps[
-        best_order
-    ]
+    best_overlaps = overlaps[best_order]
 
-    best_template_indices = tested_indices[
-        best_order
-    ]
+    best_template_indices = tested_indices[best_order]
 
     del hp_f
     del hp
 
     gc.collect()
 
-    return (
-        best_overlaps,
-        best_template_indices,
-    )
+    return (best_overlaps, best_template_indices)

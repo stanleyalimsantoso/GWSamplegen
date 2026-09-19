@@ -29,12 +29,12 @@ from bilby.gw.prior import UniformComovingVolume, UniformSourceFrame
 
 from GWSamplegen.waveform_utils import load_pycbc_templates, choose_templates_new, chirp_mass, maximum_f_lower, select_approximant, t_at_f, f_at_t, fast_point_distance
 from GWSamplegen.glitch_utils import get_glitchy_times, get_glitchy_gps_time
-from GWSamplegen.noise_utils import two_det_timeslide, get_valid_noise_times, load_psd
-from GWSamplegen.prior_utils import constructPrior, TriUniform, PowUniform, draw_mass_pair_power, draw_spin_isotropic, sample_masses_from_cm_q
-from GWSamplegen.template_utils import find_templates
+from GWSamplegen.noise_utils import two_det_timeslide, get_valid_noise_times, load_psd, load_psds_from_txt
+from GWSamplegen.prior_utils import constructPrior, TriUniform, PowUniform, GaussianMixture, draw_mass_pair_power, draw_spin_isotropic, sample_masses_from_cm_q
+from GWSamplegen.template_utils import find_templates, load_pycbc_templates_from_hdf
 #from asyncSNR_np import get_projected_waveform_mp
 from GWSamplegen.waveform_utils import get_projected_waveform_mp
-
+from pycbc.tmpltbank.coord_utils import get_cov_params
 import astropy.units as u
 import astropy.cosmology as cosmo
 from astropy.cosmology import FlatwCDM
@@ -160,60 +160,6 @@ def get_snr(args):
         snrs[detector] = snr
 
     return snrs
-
-
-# def get_snr(args):
-#     if td_approximant == "SEOBNRv4PHM" and args['mass1'] + args['mass2'] < 9:
-#         temp_td = "SEOBNRv4P"
-#     elif td_approximant == "SEOBNRv4P" and args['mass1'] + args['mass2'] > 9:
-#         temp_td = "SEOBNRv4PHM"
-#     else:
-#         temp_td = td_approximant
-#     temp_td = waveform_approximant
-#     if temp_td == "TaylorF2":
-#         temp_td = "SpinTaylorT4"
-#     try:
-#         hp, hc = get_td_waveform(
-#             mass1 = args['mass1'], mass2 = args['mass2'], 
-#             spin1z = args['spin1z'], spin2z = args['spin2z'],
-#             inclination = args['i'], distance = args['d'],
-#             approximant = temp_td, f_lower = f_lower, delta_t = delta_t
-#         )
-#     except:
-#         try:
-#             hp, hc = get_td_waveform(
-#                 mass1 = args['mass1'], mass2 = args['mass2'], 
-#                 spin1z = args['spin1z'], spin2z = args['spin2z'],
-#                 inclination = args['i'], distance = args['d'],
-#                 approximant = temp_td, f_lower = 6, delta_t = delta_t
-#             )
-#         except:
-#             hp, hc = get_td_waveform(
-#                 mass1 = args['mass1'], mass2 = args['mass2'], 
-#                 spin1z = args['spin1z'], spin2z = args['spin2z'],
-#                 inclination = args['i'], distance = args['d'],
-#                 approximant = temp_td, f_lower = 10, delta_t = delta_t / 8, f_final = 8/delta_t
-#             )
-#             #downsample to the correct delta_t
-#         hp = hp.resample(delta_t)
-    
-#     snrs = {}
-
-#     for detector in detectors:
-#         f_plus, f_cross = all_detectors[detector].antenna_pattern(
-#             right_ascension=args['ra'], declination=args['dec'],
-#             polarization=args['pol'],
-#             t_gps=args['gps'][0])
-        
-#         detector_signal = f_plus * hp + f_cross * hc
-
-#         snr = sigma(htilde=detector_signal,
-#                     psd=interpolate(psds[detector], delta_f=detector_signal.delta_f),
-#                     low_frequency_cutoff=f_lower)
-        
-#         snrs[detector] = snr
-
-#     return snrs
 
 
 def get_template(task):
@@ -363,6 +309,13 @@ def get_overlaps(args):
     if seobnr_ehm_model(temp_td_approximant):
         temp_f_lower = 5
 
+    elif temp_td_approximant == "IMRPhenomXPHM":
+        #for whatever reason, IMRPhenomXPHM has the OPPOSITE problem to most waveforms:
+        #if f_lower is too LOW, it fails to generate a waveform
+        if args['mass1'] + args['mass2'] < 4:
+            temp_f_lower = 25
+        else:
+            temp_f_lower = 15
     if temp_td_approximant in td_approximants():
         try:
             hp,_ = get_td_waveform(
@@ -627,8 +580,26 @@ if config_file:
         # powerlaw_alpha = config['powerlaw_alpha']
         mass1prior = eval(config['mass1prior'])
         mass2prior = eval(config['mass2prior'])
-        mass1_power = config['mass1_power']
-        mass2_power = config['mass2_power']
+        if mass1prior == PowerLaw:
+            if 'mass1_power' in config:
+                mass1_power = config['mass1_power']
+            else:
+                raise ValueError("mass1_power must be specified for PowerLaw prior")
+        if mass2prior == PowerLaw:
+            if 'mass2_power' in config:
+                mass2_power = config['mass2_power']
+            else:
+                raise ValueError("mass2_power must be specified for PowerLaw prior")
+        if mass1prior == GaussianMixture:
+            if 'mass1_mixture' in config:
+                mass1_mixture = config['mass1_mixture']
+            else:
+                raise ValueError("mass1_mixture must be specified for GaussianMixture prior")
+        if mass2prior == GaussianMixture:
+            if 'mass2_mixture' in config:
+                mass2_mixture = config['mass2_mixture']
+            else:
+                raise ValueError("mass2_mixture must be specified for GaussianMixture prior")
         mass1_min = config['mass1_min']
         mass1_max = config['mass1_max']
         mass2_min = config['mass2_min']
@@ -836,24 +807,31 @@ def load_pycbc_templates_from_hdf(hdf_file):
     if 'eccentricity' in f.keys():
         templates[:,6] = f['eccentricity'][()]
 
-    #sort by chirp mass
-    templates = templates[templates[:,0].argsort()]
-    print("Number of templates: ", len(templates))
-    #for i in range(len(f['mass1'])):
-    #	templates.append(f_at_t(f['mass1'][i], f['mass2'][i], f['f_low'][i], f['f_high'][i], f['duration'][i], f['delta_t'][i]))
-    return templates
 
 
 
 #loading a bank of pre-generated templates. TODO: handle multiple ways of selecting templates.
-#For BNS templates, PyCBC's geom_aligned_spin is a good choice as it produces transformation matrices for template selection,
+#For BNS templates, PyCBC's geom_aligned_bank is a good choice as it produces transformation matrices for template selection,
 #but requires the TaylorF2 metric which isn't accurate for BBH. 
 
 if bank_type == "pycbc":
     print("Note: this bank matching method only works with BNS templates.")
     template_bank_params, metricParams, aXis = load_pycbc_templates(template_bank, template_dir=template_dir)
+    if template_mass1_min is not None: #TODO: avoid code duplication here
+        cut = ((template_bank_params[:,1] > template_mass1_min) & (template_bank_params[:,1] < template_mass1_max) &
+                (template_bank_params[:,2] > template_mass2_min) & (template_bank_params[:,2] < template_mass2_max))
+    elif template_chirp_mass_min is not None:
+        cut = ((template_bank_params[:,0] > template_chirp_mass_min) & (template_bank_params[:,0] <= template_chirp_mass_max))
+        if template_q_min is not None:
+            q = template_bank_params[:,2] / template_bank_params[:,1]
+            cut = cut & (q > template_q_min) & (q <= template_q_max)
+    else:
+        cut = np.ones(len(template_bank_params), dtype=bool)
+    aXis = aXis[:,cut]
+    template_bank_params = template_bank_params[cut]
+    print("Number of templates after cut: ", len(template_bank_params))
     np.save(project_dir+"/template_params.npy",template_bank_params)
-    print("Number of templates: ", len(template_bank_params))	
+    #print("Number of templates: ", len(template_bank_params))	
 elif bank_type == "spiir":
     template_bank_params = np.load(template_bank)
     np.save(project_dir+"/template_params.npy", arr=template_bank_params)
@@ -974,14 +952,18 @@ if chirp_mass_prior is not None:
 
 else:
 
-    if mass1prior != PowerLaw:
-        #Primarily used for BNS
-        prior['mass1_source'] = constructPrior(mass1prior, mass1_min, mass1_max)
-        prior['mass2_source'] = constructPrior(mass2prior, mass2_min, mass2_max)
-    elif mass1prior == PowerLaw and mass2prior != PowerLaw:
-        #Primarily used for NSBH
-        print("mass1 is a power law, mass2 is not")
+    if mass1prior == PowerLaw:
         prior['mass1_source'] = constructPrior(mass1prior, mass1_min, mass1_max, alpha = mass1_power)
+    elif mass1prior == GaussianMixture:
+        prior['mass1_source'] = constructPrior(mass1prior, mass1_min, mass1_max, components = mass1_mixture)
+    else:
+        prior['mass1_source'] = constructPrior(mass1prior, mass1_min, mass1_max)
+
+    if mass2prior == PowerLaw:
+        prior['mass2_source'] = constructPrior(mass2prior, mass2_min, mass2_max, alpha = mass2_power)
+    elif mass2prior == GaussianMixture:
+        prior['mass2_source'] = constructPrior(mass2prior, mass2_min, mass2_max, components = mass2_mixture)
+    else:
         prior['mass2_source'] = constructPrior(mass2prior, mass2_min, mass2_max)
 
 prior['spin1z'] = constructPrior(spin1zprior, spin1z_min, spin1z_max)
@@ -1009,6 +991,15 @@ if SNR_prior is not None:
     prior['network_snr'] = constructPrior(SNR_prior, SNR_min, SNR_max, alpha = SNR_power)
 
 from GWSamplegen.noise_utils import get_valid_noise_times_from_segments, psd_from_segments
+if noise_type == "Gaussian":
+    if noise_segments is not None:
+        print("Using noise segments to generate GPS times")
+        valid_times = []
+        for segment in noise_segments:
+            valid_times.extend(np.arange(segment[0], segment[1]-duration, 1))
+    else:
+        print("Using random GPS times in the following range: 0 - 86400 seconds")
+        valid_times = np.arange(0, 86400, 1)
 if noise_segments is None:
     valid_times, _, _ = get_valid_noise_times(noise_dir,duration)
 else:
@@ -1019,8 +1010,18 @@ print(len(valid_times), "GPS times available")
 
 #load PSD 
 
-if noise_segments is None:
-    psds = load_psd(noise_dir, duration, detectors, f_lower, int(1/delta_t))
+if noise_type == "Gaussian" or noise_segments is None:
+    #check if noise_dir is a valid directory
+    try:
+        if os.path.isdir(noise_dir):
+            psds = load_psd(noise_dir, duration, detectors, f_lower, int(1/delta_t))
+
+        else:
+            raise ValueError("noise_dir is not a valid directory. If you are attempting to pass a text file, it should be in a list")
+    except:
+        print("Reading PSDs from multiple text files")
+        psds = load_psds_from_txt(noise_dir, duration, detectors, f_lower, int(1/delta_t))
+
 else:
     psds = {}
     for ifo in detectors:
