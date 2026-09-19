@@ -31,7 +31,7 @@ from GWSamplegen.waveform_utils import load_pycbc_templates, choose_templates_ne
 from GWSamplegen.glitch_utils import get_glitchy_times, get_glitchy_gps_time
 from GWSamplegen.noise_utils import two_det_timeslide, get_valid_noise_times, load_psd, load_psds_from_txt
 from GWSamplegen.prior_utils import constructPrior, TriUniform, PowUniform, GaussianMixture, draw_mass_pair_power, draw_spin_isotropic, sample_masses_from_cm_q
-from GWSamplegen.template_utils import find_templates, load_pycbc_templates_from_hdf
+from GWSamplegen.template_utils import find_templates, load_pycbc_templates_from_hdf, template_eccentricity
 #from asyncSNR_np import get_projected_waveform_mp
 from GWSamplegen.waveform_utils import get_projected_waveform_mp
 from pycbc.tmpltbank.coord_utils import get_cov_params
@@ -365,11 +365,8 @@ def get_overlaps(args):
             "f_lower": temp_f_lower, "delta_f": 1/duration, "f_final": 2048,
             "approximant": temp_fd_approximant
         }
-        if temp_fd_approximant in ["TaylorF2Ecc", "EccentricFD"]:
-            if template_bank_params.shape[1] > 6:
-                waveform_kwargs["eccentricity"] = template_bank_params[idx][6]
-            else:
-                waveform_kwargs["eccentricity"] = template_bank_params[idx][5]
+        if seobnr_ehm_model(temp_fd_approximant) or temp_fd_approximant in ["TaylorF2Ecc", "EccentricFD"]:
+            waveform_kwargs["eccentricity"] = template_eccentricity(template_bank_params[idx])
         hpt_f, _ = get_fd_waveform(**waveform_kwargs)
         hpt_f.resize(len(hp_f))
         olap = matchedfilter.match(hp_f, hpt_f, psd=psds['L1'], low_frequency_cutoff=f_lower, high_frequency_cutoff=1024)[0]
@@ -789,26 +786,6 @@ if noise_dir is not None and noise_type != "Gaussian":
         if noise_args['delta_t'] != delta_t:
             raise ValueError("""Noise delta_t does not match specified delta_t.
                                 Check noise directory and config file.""")
-
-import h5py
-from pycbc.tmpltbank.coord_utils import get_cov_params
-def load_pycbc_templates_from_hdf(hdf_file):
-    f = h5py.File(hdf_file, 'r')
-    if 'eccentricity' in f.keys():
-        templates = np.zeros((len(f['mass1']),7))
-    else:
-        templates = np.zeros((len(f['mass1']),6))
-    templates[:,1] = f['mass1'][()]
-    templates[:,2] = f['mass2'][()]
-    templates[:,3] = f['spin1z'][()]
-    templates[:,4] = f['spin2z'][()]
-    templates[:,5] = f['f_lower'][()]
-    templates[:,0] = chirp_mass(templates[:,1], templates[:,2])
-    if 'eccentricity' in f.keys():
-        templates[:,6] = f['eccentricity'][()]
-
-
-
 
 #loading a bank of pre-generated templates. TODO: handle multiple ways of selecting templates.
 #For BNS templates, PyCBC's geom_aligned_bank is a good choice as it produces transformation matrices for template selection,
