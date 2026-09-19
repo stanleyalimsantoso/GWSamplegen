@@ -28,6 +28,8 @@ from GWSamplegen import segments
 import h5py
 from gwpy.timeseries import TimeSeries as GWPYTimeSeries
 
+segments_dir = Path(__file__).resolve().parent / "segments"
+
 #TODO: handle arbitrary groups of interferometers. Assume each noise file in a dir has the same ifos
 
 def load_gps_blacklist(
@@ -38,7 +40,7 @@ def load_gps_blacklist(
 	we don't accidentally include real events in training sets or background data."""
 	
 	if event_file is None:
-		event_file = impresources.files(segments).joinpath("event_gpstimes.json")
+		event_file = segments_dir / "event_gpstimes.json"
 	else:
 		event_file = Path(event_file)
 
@@ -725,8 +727,8 @@ def get_valid_noise_times_from_segments(
 	ifo_1 = "{}_{}.txt".format(ifos[0], run)
 	if len(ifos) > 1:
 		ifo_2 = "{}_{}.txt".format(ifos[1], run)
-	ifo_1 = impresources.files(segments).joinpath(ifo_1)
-	ifo_2 = impresources.files(segments).joinpath(ifo_2)
+	ifo_1 = segments_dir / ifo_1
+	ifo_2 = segments_dir / ifo_2
 	if len(ifos) == 1:
 		#TODO: remove the requirement that V1 is the excluded ifo
 		ifo_3 = impresources.files(segments).joinpath("V1_{}.txt".format(run))
@@ -763,7 +765,7 @@ def psd_preceding(noise, sample_rate, f_lower, delta_f, seconds_before = 10):
 	return ret
 
 def segment_psd(segment, duration, detector, delta_t, f_lower):
-	psd = get_data_from_OzStar(segment, duration, detector).psd(4)
+	psd = get_data_from_OzStar(segment, duration, detector, delta_t=delta_t).psd(4)
 	psd = interpolate(psd, delta_f = 1/duration)
 	psd = inverse_spectrum_truncation(psd, int(4/delta_t), low_frequency_cutoff=f_lower)
 	return psd
@@ -783,10 +785,18 @@ def psd_from_segments(segments, duration, detector, delta_t, f_lower, max_segmen
 	return FrequencySeries(psd, delta_f = psds[0].delta_f, epoch = psds[0].epoch)
 
 
-def get_data_from_OzStar(gps_start, duration, ifo, verbose = False, root = "/datasets/LIGO/public/"):
+def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = False, root = "/datasets/LIGO/public/"):
 	"""OzStar-specific function for fetching GW data."""
+
+	#choose closest supported sample rate
+	if abs(delta_t - 1/4096) < abs(delta_t - 1/2048):
+		target_delta_t = 1/4096
+	else:
+		target_delta_t = 1/2048
+
 	if gps_start != int(gps_start):
 		print("NOTE: you have specified a non-integer GPS time to fetch. Make sure this is what you want!")
+
 	if gps_start >= 1249850209 and gps_start + duration <= 1249850209 + 4096:
 		#edge case since Hanford was locked but not in observing mode for GW190814
 		print("we're looking for GW190814 data")
@@ -798,8 +808,9 @@ def get_data_from_OzStar(gps_start, duration, ifo, verbose = False, root = "/dat
 
 		data = data[start_idx:start_idx+duration*4096]
 		data = TimeSeries(data, delta_t = 1/4096, epoch = gps_start)
-		data = data.resample(1/2048)
+		data = data.resample(target_delta_t)
 		return data
+
 	elif gps_start >= 1180920447 and gps_start + duration <= 1180920447 + 4096:
 		#edge case since Hanford was not in observing mode for GW170608
 		print("We're looking for GW170608 data")
@@ -811,37 +822,47 @@ def get_data_from_OzStar(gps_start, duration, ifo, verbose = False, root = "/dat
 
 		data = data[start_idx:start_idx+duration*4096]
 		data = TimeSeries(data, delta_t = 1/4096, epoch = gps_start)
-		data = data.resample(1/2048)
+		data = data.resample(target_delta_t)
 		return data
 
 	root = os.path.join(root, "gwosc.osgstorage.org", "gwdata")
+
 	#by looking in reverse order we avoid prematurely selecting the wrong chunk
 	ObsRuns = ["O4a", "O3b", "O3a", "O2", "O1"]
+
 	for run in ObsRuns:
 		if verbose:
 			print("Checking run", run)
+
 		if run == "O4a":
 			middle = "O4a_4KHZ_R1/STRAIN_HDF"
 		else:
 			middle = "strain.4k/hdf.v1"
+
 		chunks = np.sort(np.array(os.listdir(os.path.join(root, run, middle, ifo)), dtype = int))
 		chunkstart = np.where((chunks <= int(gps_start)))[0]
 		#chunkend = np.where((chunks >= int(gps_start+duration)))[0]
 		chunkend = np.where((chunks < int(gps_start+duration)) & (chunks > int(gps_start)))[0]
+
 		if verbose:
 			print("chunks:", chunks)
+
 		if len(chunkstart) == 0:
 			continue
 		else:
 			chunkstart = chunkstart[-1]
+
 			if len(chunkend) == 0:
 				chunkend = chunkstart
 			else:
-				chunkend = chunkend[0] 
+				chunkend = chunkend[0]
+
 				if verbose:
 					print("crosses two chunks")
+
 			if verbose:
 				print("Found chunk", chunkstart, chunkend)
+
 			break
 
 	if chunkend is None:
@@ -850,12 +871,13 @@ def get_data_from_OzStar(gps_start, duration, ifo, verbose = False, root = "/dat
 
 	segments_start = np.sort(np.array(os.listdir(os.path.join(root, run, middle, ifo,str(chunks[chunkstart])))))
 	segments_end = np.sort(np.array(os.listdir(os.path.join(root, run, middle, ifo,str(chunks[chunkend])))))
-						
+
 	segments_split_start = np.array([seg.split("-") for seg in segments_start])
 	segments_split_end = np.array([seg.split("-") for seg in segments_end])
 
 	if verbose:
 		print("segments start", segments_split_start[:,2])
+
 	seg_idx = np.where(segments_split_start[:,2].astype('int') <= gps_start)[0][-1]
 	seg_idx_end = np.where(segments_split_end[:,2].astype('int') + 4096 >= gps_start+duration)[0][0]
 
@@ -864,9 +886,21 @@ def get_data_from_OzStar(gps_start, duration, ifo, verbose = False, root = "/dat
 	else:
 		simple = True
 
+	print(ifo, "First file:", segments_start[seg_idx])
+	print(ifo, "Last file: ", segments_end[seg_idx_end])
+
+	if not simple:
+		boundary = int(segments_split_end[seg_idx_end, 2])
+		injection_time = float(events["time_geocenter"][62557])
+		print("Join GPS:", boundary)
+		print("Join relative to injection:", boundary - injection_time, "s")
+	else:
+		print("Single file: no join.")
+
 	if simple:
-		dat = GWPYTimeSeries.read(os.path.join(root, run, middle, ifo,str(chunks[chunkstart]),segments_start[seg_idx]), 
+		dat = GWPYTimeSeries.read(os.path.join(root, run, middle, ifo,str(chunks[chunkstart]),segments_start[seg_idx]),
 					format="hdf5.gwosc", start = gps_start, end = gps_start+duration)
+
 		#if there are NaNs, replace them with zeros and print a warning
 		if np.any(np.isnan(dat)):
 			print("WARNING: Found NaNs in the data!")
@@ -874,27 +908,32 @@ def get_data_from_OzStar(gps_start, duration, ifo, verbose = False, root = "/dat
 			print("Ifo:", ifo)
 
 		dat = dat.to_pycbc()
-		dat = dat.resample(1/2048)
+		dat = dat.resample(target_delta_t)
 
 	else:
 		dat_start = GWPYTimeSeries.read(os.path.join(root, run, middle, ifo,str(chunks[chunkstart]),segments_start[seg_idx]),
 				format="hdf5.gwosc", start = gps_start)
+
 		dat_end = GWPYTimeSeries.read(os.path.join(root, run, middle, ifo,str(chunks[chunkend]),segments_end[seg_idx_end]),
-				format="hdf5.gwosc", end = gps_start+duration)	
+				format="hdf5.gwosc", end = gps_start+duration)
+
 		dat_start = dat_start.to_pycbc()
 		dat_end = dat_end.to_pycbc()
-		#resample
-		dat_start = dat_start.resample(1/2048)
-		dat_end = dat_end.resample(1/2048)
-		#pad the end of the first segment 
-		dat_start.append_zeros(len(dat_end))
-		#concatenate
-		dat_start[-len(dat_end):] = dat_end
-		dat = dat_start
+
+		# Join at the original sample rate, then resample once
+		assert abs(float(dat_start.end_time) - float(dat_end.start_time)) < float(dat_start.delta_t) / 2
+
+		dat = TimeSeries(
+			np.concatenate([dat_start.numpy(), dat_end.numpy()]),
+			delta_t=dat_start.delta_t,
+			epoch=dat_start.start_time
+		)
+		dat = dat.resample(target_delta_t)
+
 	if np.any(np.isnan(dat.data)):
 		print("WARNING: Found NaNs in the data!")
 		print("GPS time:", gps_start)
-		print("Ifo:", ifo)	
+		print("Ifo:", ifo)
 		print("Returning None for now.")
 		return None
 
