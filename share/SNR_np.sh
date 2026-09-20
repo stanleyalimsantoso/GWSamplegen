@@ -5,6 +5,7 @@
 #SBATCH --time=50:00:00
 #SBATCH --mem=80gb
 #SBATCH --array=0-39
+#SBATCH --account=oz016
 
 #this script should be run using the generate_configs_workflow.sh script
 

@@ -3,8 +3,9 @@
 #SBATCH --output=./logs/%x_%a.log
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=28
-#SBATCH --time=40:00:00
+#SBATCH --time=60:00:00
 #SBATCH --mem=60G
+#SBATCH --account=oz016
 
 #this script should be run using the generate_configs_workflow.sh script
 

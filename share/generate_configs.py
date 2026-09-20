@@ -41,6 +41,12 @@ from astropy.cosmology import FlatwCDM
 from astropy.utils import iers
 iers.conf.auto_download = False
 
+import logging
+
+logging.getLogger(
+    "pyseobnr.models.SEOBNRv5EHM"
+).setLevel(logging.ERROR)
+
 
 def seobnr_ehm_model(approximant):
     return approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]
@@ -96,7 +102,8 @@ def get_snr(args):
     if temp_td in ["TaylorF2Ecc", "EccentricFD", "EccentricTD"]:
         temp_f_lower = 20
     if seobnr_ehm_model(temp_td):
-        temp_f_lower = 5
+        temp_delta_t = delta_t
+        temp_f_lower = f_lower
     if temp_td == "IMRPhenomXPHM":
         #for whatever reason, IMRPhenomXPHM has the OPPOSITE problem to most waveforms:
         #if f_lower is too LOW, it fails to generate a waveform
@@ -1261,6 +1268,10 @@ while generated_samples < n_signal_samples:
 
     template_tasks = []
     for i in range(len(snrs)):
+        #if waveform generation failed, discard this sample
+        if snrs[i] is None:
+            print("Discarding invalid waveform and resampling. Parameters:", params[i], flush = True)
+            continue
 
         network_snr = np.sqrt(sum([snrs[i][detector]**2 for detector in snrs[i]]))
 

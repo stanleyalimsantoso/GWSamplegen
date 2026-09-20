@@ -114,6 +114,9 @@ def find_templates(
 
         temp_f_lower = min(20, maximum_f_lower(waveform["mass1"], waveform["mass2"]))
 
+    if seobnr_ehm_model(temp_td_approximant):
+        temp_f_lower = 20
+
     # Initially generate the waveform at a high sample rate.
     temp_delta_t = 1 / (8 * 2048)
 
@@ -231,6 +234,11 @@ def find_templates(
             domain="frequency",
         )
 
+        temp_f_final = 1024
+
+        if seobnr_ehm_model(temp_fd_approximant):
+            temp_f_final = 2048
+
         template_kwargs = {
             "approximant": temp_fd_approximant,
             "mass1": as_float(template[1]),
@@ -238,7 +246,7 @@ def find_templates(
             "spin1z": as_float(template[3]),
             "spin2z": as_float(template[4]),
             "f_lower": as_float(temp_f_lower),
-            "f_final": 1024,
+            "f_final": temp_f_final,
             "delta_f": 1 / args["duration"],
         }
 

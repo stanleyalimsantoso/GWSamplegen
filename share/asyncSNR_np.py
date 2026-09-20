@@ -20,159 +20,204 @@ from GWSamplegen.spectrogram_utils import *
 import time
 from GWSamplegen.template_utils import seobnr_ehm_model, template_eccentricity
 
-#from astropy.utils import iers
-#iers.conf.auto_download = False
+
+import logging
+
+
+def configure_worker_logging():
+    logging.getLogger(
+        "pyseobnr.models.SEOBNRv5EHM"
+    ).setLevel(logging.ERROR)
+
+
+
+from astropy.utils import iers
+iers.conf.auto_download = False
 
 from GWSamplegen.waveform_utils import get_projected_waveform_mp
 
 def run_batch(batch_bounds):
-	# CHANGED: pass the actual batch end as well as the start, so the final partial batch
-	# does not incorrectly assume it has samples_per_batch samples.
-	n, batch_end = batch_bounds
-	batch_size = batch_end - n
+    # CHANGED: pass the actual batch end as well as the start, so the final partial batch
+    # does not incorrectly assume it has samples_per_batch samples.
+    n, batch_end = batch_bounds
+    batch_size = batch_end - n
 
-	#file_idx = templates_per_file * (np.ravel(template_ids[n:n+samples_per_batch])//templates_per_file)
-	#template_idx = np.ravel(template_ids[n:n+samples_per_batch]) % templates_per_file
+    # file_idx = templates_per_file * (np.ravel(template_ids[n:n+samples_per_batch])//templates_per_file)
+    # template_idx = np.ravel(template_ids[n:n+samples_per_batch]) % templates_per_file
 
-	t_ids = np.ravel(template_ids[n:batch_end])
+    t_ids = np.ravel(template_ids[n:batch_end])
+    t_ids = [int(i) for i in t_ids]
+    batch_template_params = templates[t_ids]
 
-	t_ids = [int(i) for i in t_ids]
-	batch_template_params = templates[t_ids]
+    # CHANGED: use len(t_ids), because the final batch can be smaller than samples_per_batch.
+    t_templates = np.zeros((len(t_ids), kmax - kmin), dtype=np.complex128)
+    # start = time.time()
 
-	# CHANGED: use len(t_ids), because the final batch can be smaller than samples_per_batch.
-	t_templates = np.zeros((len(t_ids), kmax-kmin), dtype=np.complex128)
-	#start = time.time()
+    # print(f'delta f: {delta_f} , f_final: {f_final} , kmin: {kmin}, kmax: {kmax}')
 
-	# print(f'delta f: {delta_f} , f_final: {f_final} , kmin: {kmin}, kmax: {kmax}')
-	
-	for i in range(len(t_ids)):
-		temp_fd_approximant = select_approximant(batch_template_params[i,1], batch_template_params[i,2], fd_approximant, domain='frequency')
-		template_kwargs = dict(
-			mass1=batch_template_params[i,1], mass2=batch_template_params[i,2],
-			spin1z=batch_template_params[i,3], spin2z=batch_template_params[i,4],
-			approximant=temp_fd_approximant, f_lower=f_lower,
-			delta_f=delta_f, f_final=f_final,
-		)
-		if seobnr_ehm_model(temp_fd_approximant) or temp_fd_approximant in ["TaylorF2Ecc", "EccentricFD"]:
-			template_kwargs["eccentricity"] = template_eccentricity(batch_template_params[i])
-		t_templates[i] = get_fd_waveform(**template_kwargs)[0].data[kmin:kmax]
+    for i in range(len(t_ids)):
+        temp_fd_approximant = select_approximant(
+            batch_template_params[i, 1],
+            batch_template_params[i, 2],
+            fd_approximant,
+            domain="frequency",
+        )
 
-	#create this batch's strains
-	#TODO: optimise memory usage. we're creating the waveform and strain arrays separately, which is inefficient.
-	strains = {}
-	for ifo in ifos:
-		# CHANGED: allocate only the actual number of samples in this batch.
-		strains[ifo] = np.zeros((batch_size, duration*sample_rate))
-		#reset the PSDs
-		if noise_segments is not None and noise_type != "Gaussian":
-			psds[ifo] = []
-	print(psds[ifos[0]])
-	for i in range(samples_per_batch):
-		#print("sample:", n+i, "template", t_ids[i])
-		if noise_type == "Gaussian":
-			noise = np.zeros((len(ifos), duration*sample_rate))
-			for j in range(len(ifos)):
-				noise[j] = pycbc.noise.gaussian.noise_from_psd(duration*int(1/delta_t),delta_t,psds_full[ifos[j]])
-				#seed=seed+n+i*len(ifos)+j
-		else:
-			if noise_segments is None:
-				noise = fetch_noise_loaded(segments,duration,gps[n+i],sample_rate,paths)
-			else:
-				noise = []
-				for ifo in range(len(ifos)):
-					dat = get_data_from_OzStar(gps[n+i][ifo], duration, ifos[ifo], delta_t=delta_t)
-					noise.append(dat.data)
-					psds[ifos[ifo]].append(psd_preceding(dat, sample_rate, f_lower, delta_f).data[kmin:kmax])
-				noise = np.array(noise)
-				
-		if params["injection"][n+i]:
-			
-			args = {'mass1': params['mass1'][n+i], 'mass2': params['mass2'][n+i],
-					'spin1x': params['spin1x'][n+i], 'spin2x': params['spin2x'][n+i],
-					'spin1y': params['spin1y'][n+i], 'spin2y': params['spin2y'][n+i],
-					'spin1z': params['spin1z'][n+i], 'spin2z': params['spin2z'][n+i],
-					'eccentricity': params['eccentricity'][n+i],
-					'inclination': params['i'][n+i], 'distance': params['d'][n+i],
-					'ra': params['ra'][n+i], 'dec': params['dec'][n+i],
-					'pol': params['pol'][n+i], 'gps': params['gps'][n+i][0], "f_lower": f_lower, 
-					"f_final": f_final, "delta_t": delta_t, "delta_f": delta_f, "td_approximant": td_approximant, "ifos": ifos}
+        template_kwargs = dict(
+            mass1=batch_template_params[i, 1],
+            mass2=batch_template_params[i, 2],
+            spin1z=batch_template_params[i, 3],
+            spin2z=batch_template_params[i, 4],
+            approximant=temp_fd_approximant,
+            f_lower=f_lower,
+            delta_f=delta_f,
+            f_final=f_final,
+            delta_t=delta_t,
+        )
 
-			temp, merger_offset = get_projected_waveform_mp(args)
-			#merger_offset = int(merger_offset*sample_rate)
-			#print("merger offset", merger_offset)
-						
-			for ifo in ifos:
-				#relevant quantities: 
-				#1. how long the waveform currently is. should be no greater than 512 seconds
-				#2. where the merger is. IF the merger is before the end of the strain AND the wform is 512 seconds long, we need to trim more
-				#this shouldn't be used, waveforms should be shorter than the noise.
-				w_len = np.min([len(temp[ifos.index(ifo)]), duration*sample_rate//2 + merger_offset])
-				excess_waveform = len(temp[ifos.index(ifo)]) - duration*sample_rate//2 - merger_offset
-				if excess_waveform < 0:
-					excess_waveform = 0
-				#else:
-				#	print("trimming excess waveform, ", excess_waveform, "samples")
-				#print("start, end: ", duration*sample_rate//2 - w_len + offset + merger_offset, duration*sample_rate//2 + offset + merger_offset)
-				strains[ifo][i,duration*sample_rate//2 - w_len + offset + merger_offset: duration*sample_rate//2 + offset + merger_offset] = temp[ifos.index(ifo)][excess_waveform:]
-				delta_t_h1 = all_detectors[ifo].time_delay_from_detector(other_detector=all_detectors[ifos[0]],
-													right_ascension=params['ra'][n+i],
-													declination=params['dec'][n+i],
-													t_gps=params['gps'][n+i][0])
+        if temp_fd_approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]:
+            template_kwargs["f_final"] = 8192
+            template_kwargs["eccentricity"] = template_eccentricity(
+                batch_template_params[i]
+            )
+        elif temp_fd_approximant in ["TaylorF2Ecc", "EccentricFD"]:
+            template_kwargs["eccentricity"] = template_eccentricity(
+                batch_template_params[i]
+            )
 
-				strains[ifo][i] = np.roll(strains[ifo][i], round(delta_t_h1*sample_rate))
+        t_templates[i] = get_fd_waveform(**template_kwargs)[0].data[kmin:kmax]
 
-				strains[ifo][i] += noise[ifos.index(ifo)]
-		else:
-			#print("no injection in sample ", n+i)
-			for ifo in ifos:
-				strains[ifo][i] = noise[ifos.index(ifo)]
-	#waveform_time += time.time() - start
-	ret = {}
+    # create this batch's strains
+    # TODO: optimise memory usage. we're creating the waveform and strain arrays separately, which is inefficient.
+    strains = {}
+    for ifo in ifos:
+        # CHANGED: allocate only the actual number of samples in this batch.
+        strains[ifo] = np.zeros((batch_size, duration * sample_rate))
+        # reset the PSDs
+        if noise_segments is not None and noise_type != "Gaussian":
+            psds[ifo] = []
 
-	for ifo in ifos:
-		if noise_segments is not None or noise_type == "Gaussian":
-			psds[ifo] = np.repeat(np.array(psds[ifo]), n_templates, axis=0)
+    for i in range(batch_size):
+        # print("sample:", n+i, "template", t_ids[i])
+        if noise_type == "Gaussian":
+            noise = np.zeros((len(ifos), duration * sample_rate))
+            for j in range(len(ifos)):
+                noise[j] = pycbc.noise.gaussian.noise_from_psd(
+                    duration * int(1 / delta_t), delta_t, psds_full[ifos[j]]
+                )
+                # seed=seed+n+i*len(ifos)+j
+        else:
+            if noise_segments is None:
+                noise = fetch_noise_loaded(segments, duration, gps[n + i], sample_rate, paths)
+            else:
+                noise = []
+                for ifo in range(len(ifos)):
+                    dat = get_data_from_OzStar(gps[n + i][ifo], duration, ifos[ifo], delta_t=delta_t)
+                    noise.append(dat.data)
+                    psds[ifos[ifo]].append(psd_preceding(dat, sample_rate, f_lower, delta_f).data[kmin:kmax])
+                noise = np.array(noise)
 
-		# CHANGED: final partial batch may be smaller than samples_per_batch.
-		strain = [TimeSeries(strains[ifo][i], delta_t=delta_t) for i in range(batch_size)]
-		if save_strain:
-			# CHANGED: write only batch_size strain rows, not samples_per_batch rows.
-			fp_s[ifos.index(ifo)][n - index * samples_per_file:n + batch_size - index*samples_per_file] = strains[ifo].astype(np.float32)
-			#(i)*n_templates*samples_per_batch + n_templates*n:(i+1)*n_templates*samples_per_batch + n_templates*n
-			#fp_s[ifo][(i)*n_templates + n_templates*n:(i+1)*n_templates + n_templates*n] = strains[ifo][i]
+        if params["injection"][n + i]:
+            args = {
+                'mass1': params['mass1'][n + i],
+                'mass2': params['mass2'][n + i],
+                'spin1x': params['spin1x'][n + i],
+                'spin2x': params['spin2x'][n + i],
+                'spin1y': params['spin1y'][n + i],
+                'spin2y': params['spin2y'][n + i],
+                'spin1z': params['spin1z'][n + i],
+                'spin2z': params['spin2z'][n + i],
+                'eccentricity': params['eccentricity'][n + i],
+                'inclination': params['i'][n + i],
+                'distance': params['d'][n + i],
+                'ra': params['ra'][n + i],
+                'dec': params['dec'][n + i],
+                'pol': params['pol'][n + i],
+                'gps': params['gps'][n + i][0],
+                "f_lower": f_lower,
+                "f_final": f_final,
+                "delta_t": delta_t,
+                "delta_f": delta_f,
+                "td_approximant": td_approximant,
+                "ifos": ifos,
+            }
 
-		if save_spectrograms:
-			for i in range(len(strains[ifo])):
-				#compute spectrograms
-				spec, re, im = process_single_series_complex(strains[ifo][i].astype(np.float32))
-				q, vitmap, lineaware = process_single_series_qtransform(strains[ifo][i].astype(np.float32))
-				fp_spec[ifos.index(ifo)][n + i - index*samples_per_file] = spec.astype(np.float32)
-				fp_re[ifos.index(ifo)][n + i - index*samples_per_file] = re.astype(np.float32)
-				fp_im[ifos.index(ifo)][n + i - index*samples_per_file] = im.astype(np.float32)
-				fp_q[ifos.index(ifo)][n + i - index*samples_per_file] = q.astype(np.float32)
-				fp_vitmap[ifos.index(ifo)][n + i - index*samples_per_file] = vitmap.astype(np.float32)
-				fp_lineaware[ifos.index(ifo)][n + i - index*samples_per_file] = lineaware.astype(np.float32)
+            temp, merger_offset = get_projected_waveform_mp(args)
+            # merger_offset = int(merger_offset*sample_rate)
+            # print("merger offset", merger_offset)
 
-		strain = [highpass(i,f_lower).to_frequencyseries(delta_f=delta_f).data for i in strain]
+            for ifo in ifos:
+                # relevant quantities:
+                # 1. how long the waveform currently is. should be no greater than 512 seconds
+                # 2. where the merger is. IF the merger is before the end of the strain AND the wform is 512 seconds long, we need to trim more
+                # this shouldn't be used, waveforms should be shorter than the noise.
+                w_len = np.min([len(temp[ifos.index(ifo)]), duration * sample_rate // 2 + merger_offset])
+                excess_waveform = len(temp[ifos.index(ifo)]) - duration * sample_rate // 2 - merger_offset
+                if excess_waveform < 0:
+                    excess_waveform = 0
+                # else:
+                #   print("trimming excess waveform, ", excess_waveform, "samples")
+                # print("start, end: ", duration*sample_rate//2 - w_len + offset + merger_offset, duration*sample_rate//2 + offset + merger_offset)
+                strains[ifo][i, duration * sample_rate // 2 - w_len + offset + merger_offset: duration * sample_rate // 2 + offset + merger_offset] = temp[ifos.index(ifo)][excess_waveform:]
+                delta_t_h1 = all_detectors[ifo].time_delay_from_detector(
+                    other_detector=all_detectors[ifos[0]],
+                    right_ascension=params['ra'][n + i],
+                    declination=params['dec'][n + i],
+                    t_gps=params['gps'][n + i][0],
+                )
 
-		strain = np.array(strain)[:,kmin:kmax]
-		#strain = tf.convert_to_tensor(strain, dtype=tf.complex128)
-		#strains[ifo] = strain
+                strains[ifo][i] = np.roll(strains[ifo][i], round(delta_t_h1 * sample_rate))
+                strains[ifo][i] += noise[ifos.index(ifo)]
+        else:
+            # print("no injection in sample ", n+i)
+            for ifo in ifos:
+                strains[ifo][i] = noise[ifos.index(ifo)]
 
-		#strain = np.array([strain])[:,kmin:kmax]
-		strain_np = np.repeat(strain, n_templates, axis=0)
+    # waveform_time += time.time() - start
+    ret = {}
 
-		x = numpy_matched_filter(strain_np, t_templates, psds[ifo], N, kmin, kmax, duration, delta_t = delta_t, flow = f_lower)
+    for ifo in ifos:
+        if noise_segments is not None or noise_type == "Gaussian":
+            psds[ifo] = np.repeat(np.array(psds[ifo]), n_templates, axis=0)
 
-		if reduced_chisq:
-			#multiply by the reduced chisquared time series
-			x *= reduced_chisquared_precomputed_SNR(x, t_templates, strain_np, psds[ifo], kmin, kmax, delta_f, num_bins = n_chisq_bins)
+        # CHANGED: final partial batch may be smaller than samples_per_batch.
+        strain = [TimeSeries(strains[ifo][i], delta_t=delta_t) for i in range(batch_size)]
+        if save_strain:
+            # CHANGED: write only batch_size strain rows, not samples_per_batch rows.
+            fp_s[ifos.index(ifo)][n - index * samples_per_file:n + batch_size - index * samples_per_file] = strains[ifo].astype(np.float32)
+            # (i)*n_templates*samples_per_batch + n_templates*n:(i+1)*n_templates*samples_per_batch + n_templates*n
+            # fp_s[ifo][(i)*n_templates + n_templates*n:(i+1)*n_templates + n_templates*n] = strains[ifo][i]
 
-		ret[ifo] = x[:,len(x[0])//2-seconds_before*sample_rate+offset:len(x[0])//2+seconds_after*sample_rate+offset]
-		del strain_np, x
-		gc.collect()
-	return ret
+        if save_spectrograms:
+            for i in range(len(strains[ifo])):
+                # compute spectrograms
+                spec, re, im = process_single_series_complex(strains[ifo][i].astype(np.float32))
+                q, vitmap, lineaware = process_single_series_qtransform(strains[ifo][i].astype(np.float32))
+                fp_spec[ifos.index(ifo)][n + i - index * samples_per_file] = spec.astype(np.float32)
+                fp_re[ifos.index(ifo)][n + i - index * samples_per_file] = re.astype(np.float32)
+                fp_im[ifos.index(ifo)][n + i - index * samples_per_file] = im.astype(np.float32)
+                fp_q[ifos.index(ifo)][n + i - index * samples_per_file] = q.astype(np.float32)
+                fp_vitmap[ifos.index(ifo)][n + i - index * samples_per_file] = vitmap.astype(np.float32)
+                fp_lineaware[ifos.index(ifo)][n + i - index * samples_per_file] = lineaware.astype(np.float32)
 
+        strain = [highpass(i, f_lower).to_frequencyseries(delta_f=delta_f).data for i in strain]
+        strain = np.array(strain)[:, kmin:kmax]
+        # strain = tf.convert_to_tensor(strain, dtype=tf.complex128)
+        # strains[ifo] = strain
+
+        # strain = np.array([strain])[:,kmin:kmax]
+        strain_np = np.repeat(strain, n_templates, axis=0)
+
+        x = numpy_matched_filter(strain_np, t_templates, psds[ifo], N, kmin, kmax, duration, delta_t=delta_t, flow=f_lower)
+
+        if reduced_chisq:
+            # multiply by the reduced chisquared time series
+            x *= reduced_chisquared_precomputed_SNR(x, t_templates, strain_np, psds[ifo], kmin, kmax, delta_f, num_bins=n_chisq_bins)
+
+        ret[ifo] = x[:, len(x[0]) // 2 - seconds_before * sample_rate + offset:len(x[0]) // 2 + seconds_after * sample_rate + offset]
+        del strain_np, x
+        gc.collect()
+    return ret
 def create_memmap_file(file_path, shape, dtype=np.float32, data_type='SNR'):
 	"""
 	Create a memory-mapped file with the specified shape and data type.
@@ -273,7 +318,7 @@ if __name__ == "__main__":
 	#defining some configs. some of these need to come from config files in the future.
 	sample_rate = int(1/delta_t)
 	delta_f = 1/duration
-	f_final = duration
+	f_final = sample_rate/2
 
 	#ifos = ['H1', 'L1']
 
@@ -291,29 +336,21 @@ if __name__ == "__main__":
 	#samples_per_batch is limited by how many samples we can fit into a 2 Gb tensor
 	#mp_batch is limited by the amount of memory available.
 
-	samples_per_batch = 10
-	#samples_per_file = 10000
-
-
-	#number of batches to process in parallel. determined by the available cores and memory.
-	mp_batch = 10
-
-	#n_cpus = 10
-	#set n_cpus from os
-	try:
-		n_cpus = int(os.environ['SLURM_CPUS_PER_TASK'])
-	except:
-		print("Failed to get SLURM_CPUS_PER_TASK from environment, defaulting to 4")
-		n_cpus = 4
-	print("n_cpus:",n_cpus)
+	n_cpus = int(os.environ.get("SLURM_CPUS_PER_TASK", 4))
+	templates_per_waveform = int(config["templates_per_waveform"])
 	mp_batch = n_cpus
 
+	template_pairs_per_worker = 10
+	samples_per_batch = max(
+		1, template_pairs_per_worker // templates_per_waveform
+	)
 
-	offset = np.min((offset*sample_rate, duration//2))
+	offset = np.min((offset * sample_rate, duration // 2))
 
-	samples_per_batch = min(100//(config['templates_per_waveform']),40)
-	print("SAMPLES_PER_BATCH:",samples_per_batch)
-
+	print("n_cpus:", n_cpus)
+	print("templates per waveform:", templates_per_waveform)
+	print("samples per batch:", samples_per_batch)
+	print("maximum simultaneous workers:", mp_batch)
 	###################################################load noise segments
 	if noise_segments is None:
 		_, paths, _ = get_valid_noise_times(noise_dir,0)
@@ -449,7 +486,12 @@ if __name__ == "__main__":
 		print("starting batches",[j for j, _ in batch_ranges])
 
 		start = time.time()
-		with mp.Pool(n_cpus) as p:
+		pool_size = min(mp_batch, len(batch_ranges))
+
+		with mp.Pool(
+			processes=pool_size,
+			initializer=configure_worker_logging
+		) as p:
 			results = p.map(run_batch, batch_ranges, chunksize=1)
 			#results = p.map(run_batch, [j for j in range(n,min(n+mp_batch*samples_per_batch, samples_per_file),samples_per_batch)])
 		template_time += time.time() - start

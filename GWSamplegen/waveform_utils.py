@@ -432,13 +432,14 @@ def get_projected_waveform_mp(args):
 		f_lower_temp = 15
 		if args['mass1'] + args['mass2'] < 4:
 			f_lower_temp = 25
-		delta_t_temp = args["delta_t"] 
+		delta_t_temp = args["delta_t"]
 	elif temp_approximant in ["EccentricTD", "EccentricFD", "TaylorF2Ecc"]:
-		#TODO: Add some method for specifying the reference frequency of the eccentric waveform...
 		f_lower_temp = min(20, maximum_f_lower(args['mass1'], args['mass2']))
 		delta_t_temp = args["delta_t"]
+	elif temp_approximant == "SEOBNRv5EHM":
+		f_lower_temp = args['f_lower']
+		delta_t_temp = args["delta_t"]/4
 	else:
-		#f_lower_temp = args['f_lower']
 		f_lower_temp = min(args['f_lower']*0.75, maximum_f_lower(args['mass1'], args['mass2']))
 		delta_t_temp = args["delta_t"]
 	#print("f_lower:", f_lower_temp, "delta_t:", delta_t_temp)
@@ -452,9 +453,9 @@ def get_projected_waveform_mp(args):
 			try:
 				hp, hc = get_td_waveform(args, approximant = temp_approximant, f_lower = f_lower_temp, delta_t = delta_t_temp/8)
 				print("ignore previous error, waveform generated successfully.")
-			except:
+			except Exception as e:
 				print("Failed to generate waveform. Parameters:", args)
-				exit(1)
+				raise RuntimeError("Failed to generate waveform for these parameters") from e
 		hp = hp.resample(args["delta_t"])
 		hc = hc.resample(args["delta_t"])
 	

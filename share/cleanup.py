@@ -154,7 +154,7 @@ else:
 				SNR_mem = config['SNR_mem']
 				savedir = config['project_dir']
 				rerun_script = """SNR_job=$(sbatch --job-name={} --array={} --mem={}G --parsable ${{GWSAMPLEGEN_DIR}}/share/SNR_np.sh {} {})""".format(jobname, job_ids, SNR_mem, config_file, n_jobs)
-				rerun_cleanup = """final=$(sbatch --job-name={} --mem=180G --ntasks=2 --dependency=afterok:$SNR_job --output=${{GWSAMPLEGEN_DIR}}/logs/%x.log  --parsable ${{GWSAMPLEGEN_DIR}}/share/cleanup.sh {} {} "data")""".format(cleanup_jobname, savedir, n_jobs)
+				rerun_cleanup = """final=$(sbatch --job-name={} --mem=240G --ntasks=2 --dependency=afterok:$SNR_job --output=${{GWSAMPLEGEN_DIR}}/logs/%x.log  --parsable ${{GWSAMPLEGEN_DIR}}/share/cleanup.sh {} {} "data")""".format(cleanup_jobname, savedir, n_jobs)
 				print("To rerun the jobs, run the following commands:")
 				print(rerun_script)
 				print(rerun_cleanup)
