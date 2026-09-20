@@ -929,17 +929,15 @@ def get_data_from_OzStar(gps_start, duration, ifo, delta_t = 1/2048, verbose = F
 	else:
 		simple = True
 
-	print(ifo, "First file:", segments_start[seg_idx])
-	print(ifo, "Last file: ", segments_end[seg_idx_end])
+	if verbose:
+		print(ifo, "First file:", segments_start[seg_idx])
+		print(ifo, "Last file:", segments_end[seg_idx_end])
 
-	if not simple:
-		boundary = int(segments_split_end[seg_idx_end, 2])
-		injection_time = float(events["time_geocenter"][62557])
-		print("Join GPS:", boundary)
-		print("Join relative to injection:", boundary - injection_time, "s")
-	else:
-		print("Single file: no join.")
-
+		if not simple:
+			boundary = int(segments_split_end[seg_idx_end, 2])
+			print("Join GPS:", boundary)
+		else:
+			print("Single file: no join.")
 	if simple:
 		dat = GWPYTimeSeries.read(os.path.join(root, run, middle, ifo,str(chunks[chunkstart]),segments_start[seg_idx]),
 					format="hdf5.gwosc", start = gps_start, end = gps_start+duration)
