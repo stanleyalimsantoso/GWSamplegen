@@ -10,6 +10,9 @@ from pycbc.waveform import (get_td_waveform, get_fd_waveform, td_approximants, f
 
 from pycbc.filter import matchedfilter
 
+#only for seobnrv5ehm
+import GWSamplegen.seobnr_retry
+
 import numpy as np
 import gc
 import h5py
@@ -283,7 +286,7 @@ def find_templates(
     overlaps = np.asarray(overlaps)
 
     if len(overlaps) == 0:
-        raise RuntimeError("No templates were tested.")
+        raise Runtimeucnor("No templates were tested.")
 
     if np.max(overlaps) < match_target:
         print(
