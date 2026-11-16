@@ -6,6 +6,7 @@ import multiprocessing as mp
 import argparse
 import json
 import numpy as np
+from scipy.ndimage import maximum_filter1d
 from GWSamplegen.snr_utils_np import numpy_matched_filter, np_get_cutoff_indices
 from GWSamplegen.noise_utils import get_valid_noise_times, load_noise, fetch_noise_loaded, load_psd, get_data_from_OzStar, psd_preceding, load_psds_from_txt
 from GWSamplegen.chisq_utils_np import reduced_chisquared_precomputed_SNR
@@ -214,10 +215,67 @@ def run_batch(batch_bounds):
             # multiply by the reduced chisquared time series
             x *= reduced_chisquared_precomputed_SNR(x, t_templates, strain_np, psds[ifo], kmin, kmax, delta_f, num_bins=n_chisq_bins)
 
-        ret[ifo] = x[:, len(x[0]) // 2 - seconds_before * sample_rate + offset:len(x[0]) // 2 + seconds_after * sample_rate + offset]
+        c = len(x[0]) // 2 + offset
+        if noise_shift:
+            # wider cut; the final 2 s windows are chosen in shift_noise_windows
+            ret[ifo] = x[:, c - SHIFT_PRE:c + SHIFT_POST]
+        else:
+            ret[ifo] = x[:, c - seconds_before * sample_rate:c + seconds_after * sample_rate]
         del strain_np, x
         gc.collect()
+    if noise_shift:
+        ret = shift_noise_windows(ret, n, batch_size)
     return ret
+
+
+def shift_noise_windows(wide, n, batch_size):
+    """Time-shift maximisation for clean noise samples (no injection, no placed glitch), one template per row as before.
+    A seeded coin picks which detector is shifted; it is moved against the other in SHIFT_STEP steps over +-N_SHIFT steps.
+    For each shift the search rule (get_zerolags) is applied to the central 1 s buffer: primary = a detector's peak in the
+    buffer (>= 4), secondary = the other detector's max within +-SHIFT_OFFSET samples, keep the better primary. The loudest
+    shift is kept and both 2 s windows are centred on its primary peak. If no shift reaches 4 in either detector, the buffer
+    moves 1 s earlier (inside the glitch-free stretch), up to SHIFT_TRIES buffers; the template is never changed.
+    Signals and noise samples with a placed glitch keep the central window, as before."""
+    fs, w0, w1 = sample_rate, seconds_before * sample_rate, seconds_after * sample_rate
+    c = SHIFT_PRE                                                    # centre of the sample in the wide cut
+    out = {ifo: wide[ifo][:, c - w0:c + w1].copy() for ifo in ifos}
+    shifts = np.arange(-N_SHIFT, N_SHIFT + 1) * SHIFT_STEP           # moving detector read at i - shift
+    n_clean, n_fail, tries = 0, 0, 0
+    for i in range(batch_size):
+        if params["injection"][n + i] or any(params[ifo + "_glitch"][n + i] for ifo in ifos if ifo + "_glitch" in params):
+            continue
+        for j in range(n_templates):
+            r = i * n_templates + j
+            mv = int(np.random.default_rng([seed, n_templates * (n + i) + j]).integers(2))   # index of the shifted detector
+            fx = 1 - mv
+            a = np.abs(wide[ifos[fx]][r]).astype(np.float32)
+            b = np.abs(wide[ifos[mv]][r]).astype(np.float32)
+            sa = maximum_filter1d(a, size=2 * SHIFT_OFFSET + 1, mode="constant", cval=0.0)
+            sb = maximum_filter1d(b, size=2 * SHIFT_OFFSET + 1, mode="constant", cval=0.0)
+            for k in range(SHIFT_TRIES):
+                b0 = c - fs // 2 - k * fs                            # buffer start, fixed detector frame
+                tf = b0 + int(a[b0:b0 + fs].argmax())
+                pf = a[tf]
+                seg = b[(b0 - shifts)[:, None] + np.arange(fs)[None, :]]   # moving detector's buffer for every shift
+                tm = b0 + seg.argmax(axis=1)
+                pm = seg.max(axis=1)
+                net_m = np.where(pm >= 4, np.sqrt(pm ** 2 + sa[tm] ** 2), 0.0)
+                net_f = np.where(pf >= 4, np.sqrt(pf ** 2 + sb[tf - shifts] ** 2), 0.0)
+                net = np.maximum(net_m, net_f)
+                best = int(net.argmax())
+                if net[best] > 0:
+                    break
+            tries += k + 1
+            n_clean += 1
+            if net[best] > 0:
+                sh, p = shifts[best], (tf if net_f[best] > net_m[best] else int(tm[best]))
+            else:
+                n_fail += 1
+                sh, p = 0, c                                         # never reached 4: keep the central window
+            out[ifos[fx]][r] = wide[ifos[fx]][r, p - w0:p + w1]
+            out[ifos[mv]][r] = wide[ifos[mv]][r, p - sh - w0:p - sh + w1]
+    out["_shift"] = np.array([n_clean, n_fail, tries])               # counts, summed and printed by the main loop
+    return out
 def create_memmap_file(file_path, shape, dtype=np.float32, data_type='SNR'):
 	"""
 	Create a memory-mapped file with the specified shape and data type.
@@ -308,7 +366,11 @@ if __name__ == "__main__":
 				save_spectrograms = config['save_spectrograms']
 			else:
 				save_spectrograms = False
-			
+			#time-shift maximisation for clean noise samples (see shift_noise_windows); False = old behaviour
+			noise_shift = config.get('noise_shift', False)
+			noise_shift_step = config.get('noise_shift_step', 0.05)
+			noise_shift_range = config.get('noise_shift_range', 1.0)
+
 		for key, value in config.items():
 			print(key, value)
 
@@ -346,6 +408,19 @@ if __name__ == "__main__":
 	)
 
 	offset = np.min((offset * sample_rate, duration // 2))
+
+	if noise_shift:
+		if len(ifos) != 2:
+			raise ValueError("noise_shift needs exactly two detectors")
+		SHIFT_STEP = int(round(noise_shift_step * sample_rate))
+		N_SHIFT = int(round(noise_shift_range / noise_shift_step))
+		SHIFT_OFFSET = int(round(20 * sample_rate / 2048))      # get_zerolags offset: 20 samples at 2048 Hz
+		SHIFT_TRIES = 20                                         # 1 s buffers tried, moving back from the centre
+		# SNR kept around the centre: earliest buffer, largest shift and the window around its peak (all inside the
+		# glitch-free stretch, which reaches seconds_before + 100 s before the centre and is widened after it in generate_configs)
+		SHIFT_PRE = sample_rate // 2 + (SHIFT_TRIES - 1) * sample_rate + N_SHIFT * SHIFT_STEP + seconds_before * sample_rate + SHIFT_OFFSET + 1
+		SHIFT_POST = sample_rate // 2 + N_SHIFT * SHIFT_STEP + seconds_after * sample_rate + SHIFT_OFFSET + 1
+		print(f"noise shift: {SHIFT_STEP} samples x +-{N_SHIFT}, secondary +-{SHIFT_OFFSET} samples, up to {SHIFT_TRIES} buffers")
 
 	print("n_cpus:", n_cpus)
 	print("templates per waveform:", templates_per_waveform)
@@ -473,6 +548,7 @@ if __name__ == "__main__":
 
 	from pycbc.waveform import get_td_waveform
 	all_detectors = {'H1': Detector('H1'), 'L1': Detector('L1'), 'V1': Detector('V1'), 'K1': Detector('K1')}
+	shift_stats = np.zeros(3, dtype=np.int64)    # clean noise rows, rows never reaching 4, buffers tried
 
 	for n in range(index*samples_per_file,(index+1)*samples_per_file,samples_per_batch*mp_batch):
 		#print("batch:", n//samples_per_batch)
@@ -512,6 +588,8 @@ if __name__ == "__main__":
 					fp[ifos.index(ifo)][s_idx:e_idx] = result.astype(np.complex64)
 				else:
 					fp[ifos.index(ifo)][s_idx:e_idx] = np.abs(result)
+			if noise_shift:
+				shift_stats += results[i]["_shift"]
 		#fp.flush()
 		#garbage collect
 		del results
@@ -523,6 +601,9 @@ if __name__ == "__main__":
 	print("convert time:", convert_time)
 	print("repeat time:", repeat_time)
 	print("total time:", time.time() - allstart)
+	if noise_shift and shift_stats[0]:
+		print(f"noise shift: {shift_stats[0]} clean noise rows, mean buffers tried {shift_stats[2] / shift_stats[0]:.2f}, "
+			  f"never reached SNR 4: {shift_stats[1]}")
 
 
 	t_time = time.time() - allstart

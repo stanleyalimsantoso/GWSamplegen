@@ -426,6 +426,11 @@ noise_type = "Gaussian"
 #number of samples to generate
 n_signal_samples = 10000
 n_noise_samples = 0
+#fraction of noise samples with random bank templates; the rest copy the templates of a random signal sample (1 = old behaviour)
+noise_bank_frac = 1.0
+#time-shift maximisation of clean noise samples in asyncSNR_np.py; here it only widens the glitch-free margin after the centre
+noise_shift = False
+noise_shift_range = 1.0
 
 #n_samples = 10000
 #noise_frac = 0.5
@@ -571,6 +576,10 @@ if config_file:
             noise_dir = None
         noise_type = config['noise_type']
         templates_per_waveform = config['templates_per_waveform']
+        if 'noise_bank_frac' in config:
+            noise_bank_frac = config['noise_bank_frac']
+        noise_shift = config.get('noise_shift', False)
+        noise_shift_range = config.get('noise_shift_range', 1.0)
         td_approximant = config['td_approximant']
         fd_approximant = config['fd_approximant']
         f_lower = config['f_lower']
@@ -1053,13 +1062,16 @@ if noise_type == "Real":
         glitchless_times[ifo] = []
         glitchy_freqs[ifo] = []
 
+    # noise_shift reads up to 0.5 s (half buffer) + noise_shift_range past the centre before the 2 s window: keep that glitch-free too
+    # (before the centre the glitch-free stretch already covers seconds_before + max_waveform_length)
+    glitch_seconds_after = seconds_after + (int(np.ceil(0.5 + noise_shift_range)) if noise_shift else 0)
     for ifo in detectors:
         if noise_segments is None:
             glitchy, glitchless, freq, glitch_snr = get_glitchy_times(noise_dir+"/{}_glitches.npy".format(ifo),
-                                            duration, valid_times, max_waveform_length, glitch_SNR_threshold, f_lower, seconds_before, seconds_after)
+                                            duration, valid_times, max_waveform_length, glitch_SNR_threshold, f_lower, seconds_before, glitch_seconds_after)
         else:
             glitchy, glitchless, freq, glitch_snr = get_glitchy_times("/fred/oz016/alistair/Omicron_all/{}_glitches.npy".format(ifo),
-                                            duration, valid_times, max_waveform_length, glitch_SNR_threshold, f_lower, seconds_before, seconds_after)
+                                            duration, valid_times, max_waveform_length, glitch_SNR_threshold, f_lower, seconds_before, glitch_seconds_after)
         glitchless_times[ifo] = glitchless
         glitchy_times[ifo] = glitchy
         glitchy_freqs[ifo] = freq
@@ -1493,6 +1505,15 @@ if n_noise_samples > 0:
     noise_p['overlaps'] = np.zeros(shape=(n_noise_samples, templates_per_waveform))  # This is dummy data so it saves correctly
     noise_p['injection'] = np.zeros(n_noise_samples, dtype = bool)
     noise_p['template_waveforms'] = np.random.randint(0, len(template_bank_params), size=(n_noise_samples,templates_per_waveform))
+    if noise_bank_frac < 1:
+        #copy the templates of a random signal sample of this job, so noise templates follow the signal templates.
+        #separate generator: the global random stream (and so every other noise parameter) is the same for any noise_bank_frac
+        assert n_signal_samples > 0, "noise_bank_frac < 1 needs signal samples in the same job"
+        frac_rng = np.random.default_rng(seed)
+        copy = frac_rng.uniform(size=n_noise_samples) >= noise_bank_frac
+        src = frac_rng.integers(0, len(good_params_dict['template_waveforms']), size=copy.sum())
+        noise_p['template_waveforms'][copy] = np.asarray(good_params_dict['template_waveforms'][src]).astype(int)
+        print(f"noise templates: {copy.sum()} of {n_noise_samples} copied from signal samples, the rest random from the bank")
     templates = []
     noise_p['d_eff'] = np.zeros(n_noise_samples)
     noise_p['eccentricity'] = np.zeros(n_noise_samples)
