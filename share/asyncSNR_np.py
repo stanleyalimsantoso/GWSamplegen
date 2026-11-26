@@ -19,6 +19,7 @@ from pycbc.waveform import get_fd_waveform, get_td_waveform, td_approximants, fd
 import pycbc.noise
 from GWSamplegen.spectrogram_utils import *
 import time
+from GWSamplegen.template_utils import seobnr_ehm_model, template_eccentricity
 
 #from astropy.utils import iers
 #iers.conf.auto_download = False
@@ -41,6 +42,13 @@ def run_batch(n):
 	
 	for i in range(n_templates * samples_per_batch):
 		temp_fd_approximant = select_approximant(batch_template_params[i,1], batch_template_params[i,2], fd_approximant, domain='frequency')
+		if seobnr_ehm_model(temp_fd_approximant):
+			#eccentricity from the bank; pyseobnr samples at 0.5/f_final, so f_final = 8192
+			t_templates[i] = get_fd_waveform(mass1 = batch_template_params[i,1], mass2 = batch_template_params[i,2],
+							spin1z = batch_template_params[i,3], spin2z = batch_template_params[i,4],
+							eccentricity = template_eccentricity(batch_template_params[i]),
+							approximant = temp_fd_approximant, f_lower = f_lower, delta_f = delta_f, f_final = 8192)[0].data[kmin:kmax]
+			continue
 		t_templates[i] = get_fd_waveform(mass1 = batch_template_params[i,1], mass2 = batch_template_params[i,2], 
 						spin1z = batch_template_params[i,3], spin2z = batch_template_params[i,4],
 						approximant = temp_fd_approximant, f_lower = f_lower, delta_f = delta_f, f_final = f_final)[0].data[kmin:kmax]
@@ -317,6 +325,8 @@ if __name__ == "__main__":
 	offset = np.min((offset*sample_rate, duration//2))
 
 	samples_per_batch = min(100//(config['templates_per_waveform']),40)
+	if any(seobnr_ehm_model(a) for a in (fd_approximant.values() if isinstance(fd_approximant, dict) else [fd_approximant])):
+		samples_per_batch = max(1, 10//config['templates_per_waveform'])	#SEOBNR templates are memory heavy: 10 template rows per worker
 	print("SAMPLES_PER_BATCH:",samples_per_batch)
 
 	if noise_shift:

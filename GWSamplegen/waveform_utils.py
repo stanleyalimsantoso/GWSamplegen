@@ -437,6 +437,9 @@ def get_projected_waveform_mp(args):
 		#TODO: Add some method for specifying the reference frequency of the eccentric waveform...
 		f_lower_temp = min(20, maximum_f_lower(args['mass1'], args['mass2']))
 		delta_t_temp = args["delta_t"]
+	elif temp_approximant == "SEOBNRv5EHM":
+		f_lower_temp = args['f_lower']
+		delta_t_temp = args["delta_t"]/4
 	else:
 		#f_lower_temp = args['f_lower']
 		f_lower_temp = min(args['f_lower']*0.75, maximum_f_lower(args['mass1'], args['mass2']))
@@ -480,3 +483,42 @@ def get_projected_waveform_mp(args):
 		waveforms[detector_index] = detector_signal
 
 	return waveforms, int(hp.sample_times.data[-1]* hp.sample_rate)
+
+
+#SEOBNRv5EHM initialization fallback: on a recognized initialization error, retry
+#with r_start_min = 15 M, then 20 M, each from the original inputs.
+#Importing this module installs the wrapper in pyseobnr, if pyseobnr is installed.
+from copy import deepcopy
+from importlib.util import find_spec
+
+INITIALIZATION_ERRORS = ("x_avg_computed", "starting orbit-averaged frequency", "initial condition",
+                         "initial separation", "starting separation")
+
+
+def generate_modes_with_retry(*args, **kwargs):
+    if kwargs.get("approximant") != "SEOBNRv5EHM":
+        return _original_generate_modes(*args, **kwargs)
+    original_kwargs = deepcopy(kwargs)
+    settings = original_kwargs.get("settings") or {}
+    #None is the unchanged first attempt
+    thresholds = [None]
+    if settings.get("secular_bwd_int", True):
+        thresholds += [r for r in (15.0, 20.0) if r > settings.get("r_start_min", 10.0)]
+    for r_start_min in thresholds:
+        attempt = deepcopy(original_kwargs)
+        if r_start_min is not None:
+            attempt["settings"] = dict(settings, r_start_min=r_start_min, secular_bwd_int=True)
+        try:
+            return _original_generate_modes(*args, **attempt)
+        except (ValueError, RuntimeError) as error:
+            message = str(error).lower()
+            if not any(text in message for text in INITIALIZATION_ERRORS) or r_start_min == thresholds[-1]:
+                raise
+
+
+#pyseobnr is optional: environments without SEOBNR waveforms do not install it
+if find_spec("pyseobnr") is not None:
+    import pyseobnr.generate_waveform as seobnr_waveform
+
+    _original_generate_modes = seobnr_waveform.generate_modes_opt
+    seobnr_waveform.generate_modes_opt = generate_modes_with_retry

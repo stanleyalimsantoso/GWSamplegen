@@ -32,6 +32,7 @@ from GWSamplegen.glitch_utils import get_glitchy_times, get_glitchy_gps_time
 from GWSamplegen.noise_utils import two_det_timeslide, get_valid_noise_times, load_psd, load_psds_from_txt
 from GWSamplegen.prior_utils import constructPrior, TriUniform, PowUniform, GaussianMixture, draw_mass_pair_power, draw_spin_isotropic, sample_masses_from_cm_q
 from GWSamplegen.template_utils import find_templates, load_pycbc_templates_from_hdf
+from GWSamplegen.template_utils import seobnr_ehm_model, as_float
 #from asyncSNR_np import get_projected_waveform_mp
 from GWSamplegen.waveform_utils import get_projected_waveform_mp
 from pycbc.tmpltbank.coord_utils import get_cov_params
@@ -40,6 +41,33 @@ import astropy.cosmology as cosmo
 from astropy.cosmology import FlatwCDM
 from astropy.utils import iers
 iers.conf.auto_download = False
+
+import logging
+
+logging.getLogger(
+    "pyseobnr.models.SEOBNRv5EHM"
+).setLevel(logging.ERROR)
+
+
+def build_td_kwargs(args, approximant, temp_f_lower, this_delta_t, include_f_final=False):
+    #SEOBNRv5EHM/SEOBNRv6EHM injections: aligned spins and eccentricity
+    kwargs = {
+        "mass1": as_float(args["mass1"]),
+        "mass2": as_float(args["mass2"]),
+        "inclination": as_float(args["i"]),
+        "distance": as_float(args["d"]),
+        "approximant": approximant,
+        "f_lower": as_float(temp_f_lower),
+        "delta_t": as_float(this_delta_t),
+        "spin1z": as_float(args["spin1z"]),
+        "spin2z": as_float(args["spin2z"]),
+        "eccentricity": as_float(args["eccentricity"]),
+    }
+
+    if include_f_final:
+        kwargs["f_final"] = as_float(8 / delta_t)
+
+    return kwargs
 
 
 
@@ -59,7 +87,28 @@ def get_snr(args):
         else:
             temp_f_lower = 15
 
-    if temp_td in td_approximants():
+    if seobnr_ehm_model(temp_td):
+        #eccentricity is defined at the config f_lower; generate at delta_t
+        temp_f_lower = f_lower
+        try:
+            hp, hc = get_td_waveform(
+                **build_td_kwargs(args, temp_td, temp_f_lower, delta_t)
+            )
+        except Exception as e:
+            print("Failed to generate waveform. Parameters:", args, "error was", e, "temp_td:", temp_td, "temp_f_lower:", temp_f_lower, flush = True)
+            print("trying again with delta_t / 8 and f_final.")
+            try:
+                hp, hc = get_td_waveform(
+                    **build_td_kwargs(args, temp_td, temp_f_lower, delta_t/8, include_f_final=True)
+                )
+            except Exception as e:
+                print("Failed to generate waveform. Parameters:", args, "error was", e, "temp_td:", temp_td, "temp_f_lower:", temp_f_lower, flush = True)
+                return None
+        #downsample to the correct delta_t
+        hp = hp.resample(delta_t)
+        hc = hc.resample(delta_t)
+
+    elif temp_td in td_approximants():
         
         try:
             hp, hc = get_td_waveform(
@@ -268,7 +317,22 @@ def get_overlaps(args):
             temp_f_lower = 25
         else:
             temp_f_lower = 15
-    if temp_td_approximant in td_approximants():
+    if seobnr_ehm_model(temp_td_approximant):
+        #same f_lower and waveform as the injection in get_snr
+        temp_f_lower = f_lower
+        try:
+            hp,_ = get_td_waveform(
+                **build_td_kwargs(args, temp_td_approximant, temp_f_lower, delta_t)
+            )
+        except:
+            print("Failed to get overlap with parameters ", args, "retrying with delta_t / 8")
+            hp,_ = get_td_waveform(
+                **build_td_kwargs(args, temp_td_approximant, temp_f_lower, delta_t/8, include_f_final=True)
+            )
+        hp = hp.resample(delta_t)
+        hp_f = hp.to_frequencyseries(delta_f=1/duration)
+        del hp
+    elif temp_td_approximant in td_approximants():
         try:
             hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=args['mass1'], mass2=args['mass2'],
                                 spin1x=args['spin1x'], spin2x=args['spin2x'],
@@ -1228,6 +1292,10 @@ while generated_samples < n_signal_samples:
 
     template_tasks = []
     for i in range(len(snrs)):
+        #if waveform generation failed, discard this sample
+        if snrs[i] is None:
+            print("Discarding invalid waveform and resampling. Parameters:", params[i], flush = True)
+            continue
 
         network_snr = np.sqrt(sum([snrs[i][detector]**2 for detector in snrs[i]]))
 

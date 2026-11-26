@@ -11,6 +11,31 @@ def cfac(e):
     return e/20 + 1
 
 
+def as_float(x):
+    if hasattr(x, "value"):
+        return float(x.value)
+
+    return float(x)
+
+
+def seobnr_ehm_model(approximant):
+    return approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]
+
+
+def template_eccentricity(template):
+    #eccentricity is column 6 of the seven-column bank
+    if len(template) != 7:
+        raise ValueError(
+            "Eccentric templates require seven columns: "
+            "chirp_mass, mass1, mass2, spin1z, spin2z, f_lower, eccentricity. "
+            "Regenerate template_params.npy from the eccentric HDF bank."
+        )
+    eccentricity = as_float(template[6])
+    if not np.isfinite(eccentricity) or not 0 <= eccentricity < 1:
+        raise ValueError(f"Invalid template eccentricity: {eccentricity}")
+    return eccentricity
+
+
 def find_templates(waveform, args, futile_limit = 10, match_target = 0.9, required_templates = 10, acceptable_thresh = 10):
     #waveform is a dictionary containing the waveform parameters
 
@@ -28,6 +53,10 @@ def find_templates(waveform, args, futile_limit = 10, match_target = 0.9, requir
                                             waveform['spin1z'], waveform['spin2z']), args["metricParams"]))
     
     temp_td_approximant = select_approximant(waveform['mass1'], waveform['mass2'], args["td_approximant"], domain='time')
+    if seobnr_ehm_model(temp_td_approximant):
+        #eccentric SEOBNR templates: rank without the cfac mass correction, stable order for equal distances
+        idx = np.argsort(fast_point_distance(args["aXis"], (waveform['mass1'], waveform['mass2'],
+                                            waveform['spin1z'], waveform['spin2z']), args["metricParams"]), kind="stable")
 
     #note: approximant for hp_f was IMRPhenomPv2
     #this waveform should be fast FD waveform that's accurate (for BBH that's IMRPhenomPv2)
@@ -45,6 +74,8 @@ def find_templates(waveform, args, futile_limit = 10, match_target = 0.9, requir
     if temp_td_approximant in ["TaylorF2Ecc", "EccentricFD", "EccentricTD"]:
         print("Eccentric approximant detected. Using f_lower = 20 Hz.")
         temp_f_lower = 20
+    if seobnr_ehm_model(temp_td_approximant):
+        temp_f_lower = 20
     temp_delta_t = 1/(8*2048)
     if temp_td_approximant == "IMRPhenomXPHM":
         if waveform['mass1'] + waveform['mass2'] < 4:
@@ -53,7 +84,24 @@ def find_templates(waveform, args, futile_limit = 10, match_target = 0.9, requir
         else:
             temp_f_lower = 15
     hp = None
-    if temp_td_approximant in td_approximants():
+    if seobnr_ehm_model(temp_td_approximant):
+        try:
+            hp, _ = get_td_waveform(approximant=temp_td_approximant, mass1=as_float(waveform["mass1"]), mass2=as_float(waveform["mass2"]),
+                                    spin1z=as_float(waveform["spin1z"]), spin2z=as_float(waveform["spin2z"]),
+                                    eccentricity=as_float(waveform["eccentricity"]), f_lower=as_float(temp_f_lower), delta_t=temp_delta_t)
+        except Exception:
+            print("Failed to generate waveform for injection. Parameters:", waveform, flush=True)
+            raise
+        hp = hp.resample(1 / 2048)
+
+        if -hp.sample_times[0] > args["duration"]:
+            print("Shortening sample.")
+            chop = np.argmin(np.abs(hp.sample_times + args["duration"] - 10))
+            hp = hp[chop:]
+
+        hp_f = hp.to_frequencyseries(delta_f=1 / args["duration"])
+
+    elif temp_td_approximant in td_approximants():
         try:
             hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=waveform['mass1'], mass2=waveform['mass2'],
                                 spin1x=waveform['spin1x'], spin2x=waveform['spin2x'],
@@ -85,7 +133,13 @@ def find_templates(waveform, args, futile_limit = 10, match_target = 0.9, requir
         #this waveform should be the template bank waveform. Should NOT include precession etc. 
         #unless the bank was generated with it.
         temp_fd_approximant = select_approximant(args["template_bank_params"][idx[j]][1], args["template_bank_params"][idx[j]][2], args["fd_approximant"], domain='frequency')
-        hpt_f, _ = get_fd_waveform(mass1 = args["template_bank_params"][idx[j]][1], mass2 = args["template_bank_params"][idx[j]][2],
+        if seobnr_ehm_model(temp_fd_approximant):
+            template = args["template_bank_params"][idx[j]]
+            hpt_f, _ = get_fd_waveform(approximant=temp_fd_approximant, mass1=as_float(template[1]), mass2=as_float(template[2]),
+                                    spin1z=as_float(template[3]), spin2z=as_float(template[4]), eccentricity=template_eccentricity(template),
+                                    f_lower=as_float(temp_f_lower), f_final=2048, delta_f=1 / args["duration"])
+        else:
+            hpt_f, _ = get_fd_waveform(mass1 = args["template_bank_params"][idx[j]][1], mass2 = args["template_bank_params"][idx[j]][2],
                                 spin1z = args["template_bank_params"][idx[j]][3], spin2z = args["template_bank_params"][idx[j]][4],
                                 f_lower = temp_f_lower, delta_f = 1/1024, f_final = 2048*4, approximant = temp_fd_approximant)
         
@@ -123,6 +177,9 @@ def load_pycbc_templates_from_hdf(hdf_file):
     templates[:,4] = f['spin2z'][()]
     templates[:,5] = f['f_lower'][()]
     templates[:,0] = chirp_mass(templates[:,1], templates[:,2])
+    if 'eccentricity' in f:
+        #eccentric banks: column 6 is eccentricity
+        templates = np.column_stack((templates, f['eccentricity'][()]))
     
     templates = templates[templates[:,0].argsort()]
     return templates
