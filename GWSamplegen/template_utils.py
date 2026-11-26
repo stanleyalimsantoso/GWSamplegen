@@ -10,12 +10,13 @@ from pycbc.waveform import (get_td_waveform, get_fd_waveform, td_approximants, f
 
 from pycbc.filter import matchedfilter
 
-#only for seobnrv5ehm
-import GWSamplegen.seobnr_retry
 
 import numpy as np
 import gc
 import h5py
+import logging
+
+LOG = logging.getLogger(__name__)
 
 
 def as_float(x):
@@ -24,6 +25,10 @@ def as_float(x):
 
     return float(x)
 
+def cfac(e):
+    #a correction factor: when searching for circular templates for an eccentric waveform,
+    #adjust the template mass by this factor. Tested on BNS signals.
+    return e/20 + 1
 
 def seobnr_ehm_model(approximant):
     return approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]
@@ -43,7 +48,7 @@ def template_eccentricity(template):
     return eccentricity
 
 
-def load_pycbc_templates_from_hdf(hdf_file):
+def load_pycbc_templates_from_hdf(hdf_file, return_metrics=False):
     """Load and sort a bank; column 5 is f_lower, optional column 6 is eccentricity."""
     with h5py.File(hdf_file, "r") as f:
         has_eccentricity = "eccentricity" in f
@@ -53,20 +58,33 @@ def load_pycbc_templates_from_hdf(hdf_file):
         templates[:, 0] = chirp_mass(templates[:, 1], templates[:, 2])
         if has_eccentricity:
             templates[:, 6] = f["eccentricity"][()]
-    return templates[templates[:, 0].argsort()]
+        order = np.argsort(templates[:, 0], kind="stable" if "gwsamplegen_metrics" in f else "quicksort")
+        templates = templates[order]
+        if return_metrics:
+            from GWSamplegen.metric_utils import CACHE_GROUP, load_metric_cache
+            cache = None
+            reason = "bank has no cached metrics"
+            if CACHE_GROUP in f and has_eccentricity:
+                cache, reason = load_metric_cache(f, templates, indices=order)
+            LOG.info("Bank metric cache: %s; active settings checked after PSD loading", reason)
+            return templates, cache
+    return templates
 
 
 def find_templates(
     waveform,
     args,
-    futile_limit=10,
-    match_target=0.9,
+    futile_limit=100,
+    match_target=None,
     required_templates=10,
-    acceptable_thresh=10,
+    acceptable_thresh=20,
 ):
     """
-    Select candidate templates using the smart-match metric,
-    calculate their exact overlaps, and return the best templates.
+    Check up to futile_limit metric-ranked candidates and return the best.
+
+    acceptable_thresh is the number of consecutive matches that do not improve
+    the running best before stopping. match_target is ignored and retained for
+    existing callers; there is no minimum-match requirement.
 
     Template-bank column order:
 
@@ -81,17 +99,9 @@ def find_templates(
 
     overlaps = []
 
-    # No eccentric chirp-mass correction for now.
-    a = 1.0
-
-    smart_distances = fast_point_distance(
-        args["aXis"],
-        (waveform["mass1"] * a, waveform["mass2"] * a, waveform["spin1z"], waveform["spin2z"]),
-        args["metricParams"],
-    )
-
-    # Template indices ranked by smart-match distance.
-    ranked_indices = np.argsort(smart_distances)
+    ranked_indices = rank_template_candidates(waveform, args, limit=futile_limit)
+    if args.get("cached_metrics") is not None and args["cached_metrics"].valid.all():
+        return match_cached_candidates(waveform, args, ranked_indices, futile_limit, match_target, required_templates, acceptable_thresh)
 
     temp_td_approximant = select_approximant(
         waveform["mass1"],
@@ -227,7 +237,14 @@ def find_templates(
 
     tested_indices = ranked_indices[:number_to_test]
 
-    for j, template_index in enumerate(tested_indices):
+    hp_norm = matchedfilter.sigmasq(
+        hp_f, psd=args["psds"]["L1"],
+        low_frequency_cutoff=args["f_lower"], high_frequency_cutoff=1024,
+    )
+    best_overlap = -np.inf
+    without_improvement = 0
+
+    for template_index in tested_indices:
         template = args["template_bank_params"][template_index]
 
         temp_fd_approximant = select_approximant(
@@ -268,15 +285,19 @@ def find_templates(
             psd=args["psds"]["L1"],
             low_frequency_cutoff=args["f_lower"],
             high_frequency_cutoff=1024,
+            v1_norm=hp_norm,
         )[0]
 
         overlaps.append(overlap)
 
         del hpt_f
 
-        # Stop once a sufficiently good match has been found,
-        # after testing at least acceptable_thresh templates.
-        if (np.max(overlaps) > match_target and (j + 1) >= acceptable_thresh):
+        if overlap > best_overlap:
+            best_overlap = overlap
+            without_improvement = 0
+        else:
+            without_improvement += 1
+        if without_improvement >= acceptable_thresh and len(overlaps) >= required_templates:
             break
 
     # ============================================================
@@ -286,20 +307,9 @@ def find_templates(
     overlaps = np.asarray(overlaps)
 
     if len(overlaps) == 0:
-        raise Runtimeucnor("No templates were tested.")
+        raise RuntimeError("No templates were tested.")
 
-    if np.max(overlaps) < match_target:
-        print(
-            "Failed to find a good match for injection. "
-            "Best overlap was",
-            np.max(overlaps),
-            ". m1, m2 were:",
-            waveform["mass1"],
-            waveform["mass2"],
-        )
-
-    else:
-        print("Found a good match for injection. " "Best overlap was", np.max(overlaps))
+    LOG.debug("Best match %.6f after %d candidates", best_overlap, len(overlaps))
 
     # If the loop stopped early, keep only indices that
     # actually had their exact overlaps calculated.
@@ -317,3 +327,150 @@ def find_templates(
     gc.collect()
 
     return (best_overlaps, best_template_indices)
+
+
+def rank_template_candidates(waveform, args, legacy_distances=None, limit=100):
+    """Select the nearest candidates using every stored template metric."""
+    cache = args.get("cached_metrics")
+    if cache is not None and cache.valid.all():
+        point = [as_float(waveform[name]) for name in ("mass1","mass2","spin1z","spin2z","eccentricity")]
+        distances = cache.distances(point)
+        count = min(limit, len(distances))
+        nearest = np.argpartition(distances, count - 1)[:count]
+        return nearest[np.argsort(distances[nearest], kind="stable")]
+
+    if legacy_distances is None:
+        legacy_distances = fast_point_distance(args["aXis"], [waveform[name] for name in ("mass1","mass2","spin1z","spin2z")], args["metricParams"])
+    return np.argsort(legacy_distances, kind="stable")[:limit]
+
+
+def match_cached_candidates(waveform, args, ranking, limit, target, required, acceptable):
+    """Match ranked candidates, stopping after consecutive non-improvements.
+
+    target is ignored, as in find_templates. Keep the existing call signature.
+    """
+    from GWSamplegen.bank_utils import production_waveform
+    settings = args["metric_waveform"]
+    lower = settings.get("analysis_lower", settings["f_lower"])
+    psd = args["psds"]["L1"]
+    point = [as_float(waveform[name]) for name in
+             ("mass1", "mass2", "spin1z", "spin2z", "eccentricity")]
+    hp = production_waveform(point, settings)
+    hp_norm = matchedfilter.sigmasq(
+        hp, psd=psd, low_frequency_cutoff=lower,
+        high_frequency_cutoff=settings["f_upper"],
+    )
+    overlaps, tested = [], []
+    best_overlap = -np.inf
+    without_improvement = 0
+    for index in ranking[:limit]:
+        row = args["template_bank_params"][index]
+        other = production_waveform(row[[1, 2, 3, 4, 6]], settings)
+        value = matchedfilter.match(
+            hp, other, psd=psd, low_frequency_cutoff=lower,
+            high_frequency_cutoff=settings["f_upper"],
+            v1_norm=hp_norm, subsample_interpolation=True,
+        )[0]
+        overlaps.append(value)
+        tested.append(index)
+        if value > best_overlap:
+            best_overlap = value
+            without_improvement = 0
+        else:
+            without_improvement += 1
+        if without_improvement >= acceptable and len(tested) >= required:
+            break
+    if not tested:
+        raise RuntimeError("No templates were tested")
+    best = np.argsort(overlaps,kind="stable")[::-1][:required]
+    return np.asarray(overlaps)[best], np.asarray(tested)[best]
+
+
+_TEMPLATE_WORKER_ARGS = None
+
+
+def initialize_template_worker(args):
+    """Initialize shared read-only bank/cache inputs once per worker."""
+    global _TEMPLATE_WORKER_ARGS
+    _TEMPLATE_WORKER_ARGS = args
+    for value in args.values():
+        if isinstance(value,np.ndarray):
+            value.setflags(write=False)
+    cache = args.get("cached_metrics")
+    if cache is not None:
+        for name in ("matrices","coordinates","valid","status","template_ids","noise"):
+            value = getattr(cache,name,None)
+            if isinstance(value,np.ndarray):
+                value.setflags(write=False)
+
+
+def find_templates_worker(task):
+    waveform, futile, target, required, acceptable = task
+    return find_templates(waveform,_TEMPLATE_WORKER_ARGS,futile,target,required,acceptable)
+
+
+from copy import deepcopy
+import pyseobnr.generate_waveform as waveform
+
+
+# Keep the original function.
+_original_generate_modes = waveform.generate_modes_opt
+
+
+def generate_modes_with_retry(*args, **kwargs):
+
+    if kwargs.get("approximant") != "SEOBNRv5EHM":
+        return _original_generate_modes(*args, **kwargs)
+
+    original_kwargs = deepcopy(kwargs)
+    settings = original_kwargs.get("settings") or {}
+
+    # None means the normal, unchanged first attempt.
+    thresholds = [None]
+
+    if settings.get("secular_bwd_int", True):
+        thresholds += [
+            r for r in (15.0, 20.0)
+            if r > settings.get("r_start_min", 10.0)
+        ]
+
+    for r_start_min in thresholds:
+
+        # Restart from the original inputs on every attempt.
+        attempt = deepcopy(original_kwargs)
+
+        if r_start_min is not None:
+            attempt["settings"] = dict(
+                settings,
+                r_start_min=r_start_min,
+                secular_bwd_int=True,
+            )
+
+            LOG.debug("Retrying SEOBNRv5EHM with r_start_min = %s M", r_start_min)
+
+        try:
+            return _original_generate_modes(*args, **attempt)
+
+        except (ValueError, RuntimeError) as error:
+            message = str(error).lower()
+
+            initialization_error = any(
+                text in message
+                for text in (
+                    "x_avg_computed",
+                    "starting orbit-averaged frequency",
+                    "initial condition",
+                    "initial separation",
+                    "starting separation",
+                )
+            )
+
+            # Stop for unrelated errors or after the final attempt.
+            if not initialization_error or r_start_min == thresholds[-1]:
+                raise
+
+            LOG.debug("Waveform initialization failed: %s", error)
+
+
+# Route subsequent waveform generation through the retry function.
+waveform.generate_modes_opt = generate_modes_with_retry

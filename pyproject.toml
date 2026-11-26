@@ -19,11 +19,15 @@ readme = "README.md"
 license = {text = "MIT License"}
 
 [tool.setuptools]
-packages = ['GWSamplegen', 'GWSamplegen.segments', 'GWSamplegen.mldatafind']
+packages = ['GWSamplegen', 'GWSamplegen.segments', 'GWSamplegen.mldatafind', 'GWSamplegen._metric']
 include-package-data = true
 
 [tool.setuptools.package-data]
 GWSamplegen = ['segments/*']
+"GWSamplegen._metric" = ["*.json", "*.pyx"]
+
+[project.optional-dependencies]
+metric = ["pyseobnr == 0.3.6", "Cython >= 3.0", "scipy >= 1.13"]
 
 [build-system]
 requires = ["setuptools", "wheel"]

@@ -5,6 +5,8 @@ Utilities for selecting templates for matching with data.
 
 """
 
+import logging
+
 import numpy as np
 import scipy.stats as st
 from pycbc.tmpltbank.option_utils import metricParameters
@@ -12,6 +14,8 @@ from pycbc.tmpltbank.coord_utils import get_point_distance, get_cov_params
 from pathlib import Path
 import h5py
 from typing import Tuple
+
+LOG = logging.getLogger(__name__)
 
 
 def chirp_mass(m1,m2):
@@ -481,3 +485,76 @@ def get_projected_waveform_mp(args):
 		waveforms[detector_index] = detector_signal
 
 	return waveforms, int(hp.sample_times.data[-1]* hp.sample_rate)
+
+
+# SEOBNRv5EHM initialization fallback.
+# Try the original settings first. On recognized initialization errors,
+# retry with minimum starting separations of 15 M, then 20 M.
+# Each attempt starts from the original input parameters.
+# Importing this module installs the retry wrapper in pyseobnr.
+
+from copy import deepcopy
+import pyseobnr.generate_waveform as seobnr_waveform
+
+
+# Keep the original function.
+_original_generate_modes = seobnr_waveform.generate_modes_opt
+
+
+def generate_modes_with_retry(*args, **kwargs):
+
+    if kwargs.get("approximant") != "SEOBNRv5EHM":
+        return _original_generate_modes(*args, **kwargs)
+
+    original_kwargs = deepcopy(kwargs)
+    settings = original_kwargs.get("settings") or {}
+
+    # None means the normal, unchanged first attempt.
+    thresholds = [None]
+
+    if settings.get("secular_bwd_int", True):
+        thresholds += [
+            r for r in (15.0, 20.0)
+            if r > settings.get("r_start_min", 10.0)
+        ]
+
+    for r_start_min in thresholds:
+
+        # Restart from the original inputs on every attempt.
+        attempt = deepcopy(original_kwargs)
+
+        if r_start_min is not None:
+            attempt["settings"] = dict(
+                settings,
+                r_start_min=r_start_min,
+                secular_bwd_int=True,
+            )
+
+            LOG.debug("Retrying SEOBNRv5EHM with r_start_min = %s M", r_start_min)
+
+        try:
+            return _original_generate_modes(*args, **attempt)
+
+        except (ValueError, RuntimeError) as error:
+            message = str(error).lower()
+
+            initialization_error = any(
+                text in message
+                for text in (
+                    "x_avg_computed",
+                    "starting orbit-averaged frequency",
+                    "initial condition",
+                    "initial separation",
+                    "starting separation",
+                )
+            )
+
+            # Stop for unrelated errors or after the final attempt.
+            if not initialization_error or r_start_min == thresholds[-1]:
+                raise
+
+            LOG.debug("Waveform initialization failed: %s", error)
+
+
+# Route subsequent waveform generation through the retry function.
+seobnr_waveform.generate_modes_opt = generate_modes_with_retry

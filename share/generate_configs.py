@@ -26,12 +26,12 @@ from bilby.core.prior import (
     Triangular,
 )
 from bilby.gw.prior import UniformComovingVolume, UniformSourceFrame
-
+from GWSamplegen.metric_utils import activate_metric_cache
 from GWSamplegen.waveform_utils import load_pycbc_templates, choose_templates_new, chirp_mass, maximum_f_lower, select_approximant, t_at_f, f_at_t, fast_point_distance
 from GWSamplegen.glitch_utils import get_glitchy_times, get_glitchy_gps_time
 from GWSamplegen.noise_utils import two_det_timeslide, get_valid_noise_times, load_psd, load_psds_from_txt
 from GWSamplegen.prior_utils import constructPrior, TriUniform, PowUniform, GaussianMixture, draw_mass_pair_power, draw_spin_isotropic, sample_masses_from_cm_q
-from GWSamplegen.template_utils import find_templates, load_pycbc_templates_from_hdf, template_eccentricity
+from GWSamplegen.template_utils import find_templates, load_pycbc_templates_from_hdf, template_eccentricity, initialize_template_worker, find_templates_worker
 #from asyncSNR_np import get_projected_waveform_mp
 from GWSamplegen.waveform_utils import get_projected_waveform_mp
 from pycbc.tmpltbank.coord_utils import get_cov_params
@@ -831,6 +831,7 @@ elif bank_type == "spiir":
     print("Number of templates: ", len(template_bank_params))	
 
 elif bank_type == "pycbc_smart_match":
+    cached_metrics = None
     #if template bank is an hdf file, load the templates from the hdf file
     #and generate the metricParams and aXis from the metricParam_source file
     #else load the templates from the txt file (same as the pycbc option)
@@ -838,7 +839,7 @@ elif bank_type == "pycbc_smart_match":
     if template_bank.endswith(".hdf"):
         print("loading templates from hdf file")
         _, metricParams, _ = load_pycbc_templates(metricParam_source, template_dir=template_dir)
-        template_bank_params = load_pycbc_templates_from_hdf(template_bank)
+        template_bank_params, cached_metrics = load_pycbc_templates_from_hdf(template_bank, return_metrics=True)
         aXis = get_cov_params(template_bank_params[:,1],template_bank_params[:,2],template_bank_params[:,3],template_bank_params[:,4],metricParams,metricParams.fUpper)
     else:
         print("loading templates from txt file")
@@ -862,6 +863,8 @@ elif bank_type == "pycbc_smart_match":
     else:
         cut = np.ones(len(template_bank_params), dtype=bool)
     aXis = aXis[:,cut]
+    if cached_metrics is not None:
+        cached_metrics = cached_metrics.subset(cut)
     template_bank_params = template_bank_params[cut]
     print("Number of templates after cut: ", len(template_bank_params))
     np.save(project_dir+"/template_params.npy", arr=template_bank_params)
@@ -877,6 +880,7 @@ global psds
 
 #set a seed to ensure reproducibility
 np.random.seed(seed)
+bilby.core.utils.random.seed(seed)  # bilby priors use their own RNG, not np.random
 print("seed: ", seed)
 
 
@@ -1019,6 +1023,14 @@ else:
     psds = {}
     for ifo in detectors:
         psds[ifo] = psd_from_segments(noise_segments, duration, ifo, delta_t, f_lower)
+
+if bank_type == "pycbc_smart_match":
+    from GWSamplegen.bank_utils import WAVEFORM_DEFAULTS
+    metric_waveform = dict(WAVEFORM_DEFAULTS, delta_f=1/duration, f_lower=20., analysis_lower=float(f_lower), f_upper=float(config.get("f_upper",1024.)))
+    metric_waveform.update(config.get("metric_waveform_settings",{}))
+    # The cached metric may use a different PSD and frequency grid (it only ranks
+    # candidates); the matches use this runtime PSD and metric_waveform.
+    cached_metrics = activate_metric_cache(cached_metrics, template_bank_params, metric_waveform, psds.get("L1"), td_approximant, fd_approximant, enabled=config.get("cached_metrics_enabled",True))
 
 all_detectors = {'H1': Detector('H1'), 'L1': Detector('L1'), 'V1': Detector('V1'), 'K1': Detector('K1')}
 
@@ -1384,9 +1396,10 @@ while generated_samples < n_signal_samples:
         print(len(good_params[previous_good_params_length: ]), "tasks to run")
         t_args = {"aXis": aXis, "metricParams": metricParams, "template_bank_params":template_bank_params,
                    "td_approximant": td_approximant, "fd_approximant": fd_approximant,
-                  "f_lower": f_lower, "psds": psds , "duration": duration}
-        with mp.Pool(processes=n_cpus) as pool:
-            olaps = pool.starmap(find_templates, [(good_params[previous_good_params_length: ][n], t_args, smart_match_limit, 0.95, templates_per_waveform, 20) for n in range(len(good_params[previous_good_params_length: ]))], chunksize = 1)
+                  "f_lower": f_lower, "psds": psds , "duration": duration,
+                  "cached_metrics": cached_metrics, "metric_waveform": metric_waveform}
+        with mp.Pool(processes=n_cpus, initializer=initialize_template_worker, initargs=(t_args,)) as pool:
+            olaps = list(pool.imap(find_templates_worker, [(point, smart_match_limit, 0.95, templates_per_waveform, 20) for point in good_params[previous_good_params_length:]], chunksize=1))
             pool.close()
             pool.join()
         print(f"Time for template selection multiprocessing of all tasks: {time.time() - t_task} seconds")

@@ -55,3 +55,9 @@ share/python-wheels/
 *.egg
 MANIFEST
 
+
+# Reproducible bank outputs and optional generated sensitivity builds
+bank_projects/
+GWSamplegen/_metric/*.c
+GWSamplegen/_metric/*.so
+!config_bank_seobnrv5ehm.json
