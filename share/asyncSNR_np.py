@@ -325,7 +325,7 @@ if __name__ == "__main__":
 	offset = np.min((offset*sample_rate, duration//2))
 
 	samples_per_batch = min(100//(config['templates_per_waveform']),40)
-	if any(seobnr_ehm_model(a) for a in (fd_approximant.values() if isinstance(fd_approximant, dict) else [fd_approximant])):
+	if seobnr_ehm_model(fd_approximant):
 		samples_per_batch = max(1, 10//config['templates_per_waveform'])	#SEOBNR templates are memory heavy: 10 template rows per worker
 	print("SAMPLES_PER_BATCH:",samples_per_batch)
 

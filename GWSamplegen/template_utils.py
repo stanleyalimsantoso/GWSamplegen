@@ -20,7 +20,9 @@ def as_float(x):
 
 
 def seobnr_ehm_model(approximant):
-    return approximant in ["SEOBNRv5EHM", "SEOBNRv6EHM"]
+    #approximant: a name, or a dict of names by mass range
+    names = approximant.values() if isinstance(approximant, dict) else [approximant]
+    return any(name in ["SEOBNRv5EHM", "SEOBNRv6EHM"] for name in names)
 
 
 def template_eccentricity(template):
@@ -258,8 +260,8 @@ def load_pycbc_templates_from_hdf(hdf_file, return_metrics=False):
     templates[:,4] = f['spin2z'][()]
     templates[:,5] = f['f_lower'][()]
     templates[:,0] = chirp_mass(templates[:,1], templates[:,2])
-    if 'eccentricity' in f:
-        #eccentric banks: column 6 is eccentricity
+    if return_metrics and 'eccentricity' in f:
+        #eccentric banks in SEOBNR runs: column 6 is eccentricity
         templates = np.column_stack((templates, f['eccentricity'][()]))
     
     if CACHE_GROUP in f:

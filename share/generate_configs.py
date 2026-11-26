@@ -318,22 +318,7 @@ def get_overlaps(args):
             temp_f_lower = 25
         else:
             temp_f_lower = 15
-    if seobnr_ehm_model(temp_td_approximant):
-        #same f_lower and waveform as the injection in get_snr
-        temp_f_lower = f_lower
-        try:
-            hp,_ = get_td_waveform(
-                **build_td_kwargs(args, temp_td_approximant, temp_f_lower, delta_t)
-            )
-        except:
-            print("Failed to get overlap with parameters ", args, "retrying with delta_t / 8")
-            hp,_ = get_td_waveform(
-                **build_td_kwargs(args, temp_td_approximant, temp_f_lower, delta_t/8, include_f_final=True)
-            )
-        hp = hp.resample(delta_t)
-        hp_f = hp.to_frequencyseries(delta_f=1/duration)
-        del hp
-    elif temp_td_approximant in td_approximants():
+    if temp_td_approximant in td_approximants():
         try:
             hp,_ = get_td_waveform(approximant=temp_td_approximant, mass1=args['mass1'], mass2=args['mass2'],
                                 spin1x=args['spin1x'], spin2x=args['spin2x'],
@@ -813,7 +798,7 @@ if noise_dir is not None and noise_type != "Gaussian":
 
 
 #SEOBNRv5EHM/SEOBNRv6EHM runs: cached-metric template selection and seeded bilby priors
-seobnr_run = any(seobnr_ehm_model(a) for x in (td_approximant, fd_approximant) for a in (x.values() if isinstance(x, dict) else [x]))
+seobnr_run = seobnr_ehm_model(td_approximant) or seobnr_ehm_model(fd_approximant)
 
 #loading a bank of pre-generated templates. TODO: handle multiple ways of selecting templates.
 #For BNS templates, PyCBC's geom_aligned_bank is a good choice as it produces transformation matrices for template selection,
